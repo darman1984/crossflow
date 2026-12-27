@@ -17,7 +17,7 @@ if not exist ".venv\Scripts\python.exe" (
     )
 )
 
-".venv\Scripts\python.exe" -c "import PyQt6, cryptography" >nul 2>&1
+".venv\Scripts\python.exe" -c "import cryptography" >nul 2>&1
 if errorlevel 1 (
     echo [2/2] Installing dependencies from requirements.txt...
     ".venv\Scripts\pip.exe" install -r requirements.txt

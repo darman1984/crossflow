@@ -15,10 +15,6 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from PyQt6.QtCore import QObject, Qt, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
-from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
-
 from client_android.adb_uhid_bridge import AdbUhidBridge
 from server_windows.clipboard_sync import ClipboardSyncManager
 from server_windows.edge_detector import EdgeDetector
@@ -30,7 +26,6 @@ from server_windows.monitor_info import (
     get_primary_monitor,
 )
 from server_windows.net_server import CrossFlowNetServer
-from server_windows.settings_gui import SettingsWindow
 from shared.config import APP_NAME, AppSettings, load_settings, save_settings
 from shared.crypto_auth import PairingManager
 from shared.device_store import DeviceRecord, DeviceStore, MonitorRect, TopologyStore
@@ -43,10 +38,34 @@ logging.basicConfig(
 logger = logging.getLogger("crossflow.server")
 
 
-class ServerSignals(QObject):
-    clients_changed = pyqtSignal()
-    mode_changed = pyqtSignal(str, str)  # (mode: 'local'|'remote', detail)
-    toast_requested = pyqtSignal(str, str)
+class _SimpleSignal:
+    """GUI-agnostic thread-safe signal supporting both PyQt6 and built-in Tkinter backends."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._callbacks: list[Any] = []
+
+    def connect(self, cb: Any) -> None:
+        with self._lock:
+            self._callbacks.append(cb)
+
+    def emit(self, *args: Any) -> None:
+        with self._lock:
+            cbs = list(self._callbacks)
+        for cb in cbs:
+            try:
+                cb(*args)
+            except Exception:
+                pass
+
+
+class ServerSignals:
+    """Signal bus used by CrossFlowServerController without requiring PyQt6 DLLs."""
+
+    def __init__(self) -> None:
+        self.clients_changed = _SimpleSignal()
+        self.mode_changed = _SimpleSignal()
+        self.toast_requested = _SimpleSignal()
 
 
 class CrossFlowServerController:
@@ -363,40 +382,40 @@ class CrossFlowServerController:
         self.net_server.broadcast_clipboard(text, exclude_device_id=device_id)
 
 
-def _make_tray_icon(color_hex: str) -> QIcon:
-    pm = QPixmap(64, 64)
-    pm.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    p.setBrush(QColor(color_hex))
-    p.setPen(Qt.PenStyle.NoPen)
-    p.drawRoundedRect(6, 6, 52, 52, 14, 14)
-    p.setPen(QColor("#FFFFFF"))
-    p.setBrush(QColor("#FFFFFF"))
-    p.drawRoundedRect(14, 20, 16, 22, 3, 3)
-    p.drawRoundedRect(34, 20, 16, 22, 3, 3)
-    p.end()
-    return QIcon(pm)
+def _run_pyqt_server(controller: CrossFlowServerController, instance_guard: SingleInstanceGuard) -> int:
+    from PyQt6.QtCore import QObject, Qt, pyqtSignal
+    from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
+    from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+    from server_windows.settings_gui import SettingsWindow
 
+    class _QtBridge(QObject):
+        clients_changed = pyqtSignal()
+        mode_changed = pyqtSignal(str, str)
+        toast_requested = pyqtSignal(str, str)
 
-def main() -> int:
-    enable_dpi_awareness()
+    def _make_tray_icon(color_hex: str) -> QIcon:
+        pm = QPixmap(64, 64)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setBrush(QColor(color_hex))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawRoundedRect(6, 6, 52, 52, 14, 14)
+        p.setPen(QColor("#FFFFFF"))
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawRoundedRect(14, 20, 16, 22, 3, 3)
+        p.drawRoundedRect(34, 20, 16, 22, 3, 3)
+        p.end()
+        return QIcon(pm)
+
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName(APP_NAME)
 
-    # Prevent duplicate server instances from fighting over ports/hooks (#12)
-    instance_guard = SingleInstanceGuard("Global\\CrossFlowServerSingleInstance")
-    if not instance_guard.acquire():
-        QMessageBox.warning(
-            None,
-            APP_NAME,
-            "CrossFlow 서버가 이미 실행 중입니다.\n시스템 트레이 아이콘을 확인해 주세요.",
-        )
-        return 1
-
-    signals = ServerSignals()
-    controller = CrossFlowServerController(signals)
+    qt_bridge = _QtBridge()
+    controller.signals.clients_changed.connect(lambda: qt_bridge.clients_changed.emit())
+    controller.signals.mode_changed.connect(lambda m, d: qt_bridge.mode_changed.emit(m, d))
+    controller.signals.toast_requested.connect(lambda t, m: qt_bridge.toast_requested.emit(t, m))
 
     window = SettingsWindow(
         settings=controller.settings,
@@ -476,8 +495,8 @@ def main() -> int:
         tray.setToolTip(f"{APP_NAME} 서버 - {detail}")
         tray.setIcon(icon_remote if mode == "remote" else icon_local)
 
-    signals.mode_changed.connect(_on_mode)
-    signals.clients_changed.connect(
+    qt_bridge.mode_changed.connect(_on_mode)
+    qt_bridge.clients_changed.connect(
         lambda: (
             window.refresh_all(),
             _on_mode(
@@ -486,12 +505,11 @@ def main() -> int:
             ),
         )
     )
-    signals.toast_requested.connect(
+    qt_bridge.toast_requested.connect(
         lambda title, msg: tray.showMessage(title, msg, QSystemTrayIcon.MessageIcon.Warning, 3000)
     )
 
     controller.start()
-
     window.show()
     tray.showMessage(
         f"{APP_NAME} 서버 실행됨",
@@ -499,9 +517,49 @@ def main() -> int:
         QSystemTrayIcon.MessageIcon.Information,
         3000,
     )
+    return app.exec()
+
+
+def main() -> int:
+    enable_dpi_awareness()
+
+    # Prevent duplicate server instances from fighting over ports/hooks (#12)
+    instance_guard = SingleInstanceGuard("Global\\CrossFlowServerSingleInstance")
+    if not instance_guard.acquire():
+        msg = "CrossFlow 서버가 이미 실행 중입니다.\n실행 중인 창 또는 시스템 트레이를 확인해 주세요."
+        logger.warning(msg)
+        try:
+            import tkinter as tk
+            from tkinter import messagebox
+
+            r = tk.Tk()
+            r.withdraw()
+            messagebox.showwarning(APP_NAME, msg)
+            r.destroy()
+        except Exception:
+            pass
+        return 1
+
+    signals = ServerSignals()
+    controller = CrossFlowServerController(signals)
 
     try:
-        return app.exec()
+        try:
+            import PyQt6.QtWidgets  # noqa: F401
+            pyqt_ok = True
+        except Exception as exc:
+            logger.warning(
+                "PyQt6를 불러올 수 없어 내장 Tkinter UI로 자동 전환합니다. (사유: %s)",
+                exc,
+            )
+            pyqt_ok = False
+
+        if pyqt_ok:
+            return _run_pyqt_server(controller, instance_guard)
+
+        from server_windows.tk_gui import run_tk_server_app
+
+        return run_tk_server_app(controller, instance_guard)
     finally:
         instance_guard.release()
 

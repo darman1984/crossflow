@@ -1,2 +1,4 @@
-PyQt6>=6.6.0
 cryptography>=42.0.0
+# Optional GUI backend (auto-used if allowed; built-in Tkinter UI is used automatically
+# on Windows 11 Smart App Control PCs where unsigned Qt6 DLLs are blocked):
+# PyQt6>=6.6.0
