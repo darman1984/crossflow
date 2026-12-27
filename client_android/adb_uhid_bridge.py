@@ -604,7 +604,9 @@ class AdbUhidBridge:
             was_uhid = self._uhid_active
             encoding = self._uhid_encoding
             wq = self._write_queue
+            writer_thread = self._writer_thread
             self._proc = None
+            self._writer_thread = None
             self._connected = False
             self._uhid_active = False
             self._mouse_buttons = 0
@@ -614,27 +616,31 @@ class AdbUhidBridge:
             self._pending_dy = 0
             self._write_started_at = 0.0
 
+        # Enqueue UHID_DESTROY + sentinel asynchronously so disconnect() NEVER blocks
+        # the GUI thread on a full/hung ADB pipe (Issue #1-M).
+        if proc is not None and was_uhid and proc.poll() is None:
+            frame = pack_uhid_destroy()
+            line = (
+                encode_mksh_octal_line(frame)
+                if encoding == "mksh_octal"
+                else (base64.b64encode(frame) + b"\n")
+            )
+            try:
+                wq.put_nowait(line)
+            except queue.Full:
+                pass
         try:
             wq.put_nowait(None)
-        except Exception:
+        except queue.Full:
             pass
+
+        if writer_thread is not None and writer_thread.is_alive() and threading.current_thread() is not writer_thread:
+            writer_thread.join(timeout=0.25)
 
         if proc is not None:
             try:
-                if was_uhid and proc.stdin and proc.poll() is None:
-                    frame = pack_uhid_destroy()
-                    line = (
-                        encode_mksh_octal_line(frame)
-                        if encoding == "mksh_octal"
-                        else (base64.b64encode(frame) + b"\n")
-                    )
-                    proc.stdin.write(line)
-                    proc.stdin.flush()
-            except Exception:
-                pass
-            try:
                 proc.terminate()
-                proc.wait(timeout=1.0)
+                proc.wait(timeout=0.5)
             except Exception:
                 try:
                     proc.kill()

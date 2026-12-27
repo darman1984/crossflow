@@ -506,6 +506,118 @@ class TestFollowUpAK(unittest.TestCase):
         finally:
             bridge.disconnect()
 
+    # ------------------------------------------------------------------
+    # L: Migration save PermissionError must NOT reset loaded settings/device_id
+    # ------------------------------------------------------------------
+    def test_L_migration_save_permission_error_preserves_settings(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "settings.json"
+            p.write_text(
+                json.dumps({"device_id": "keep-this-id", "device_name": "MyLaptop", "panic_hotkey": "ScrollLock"}),
+                encoding="utf-8",
+            )
+            with patch("shared.config.save_settings", side_effect=PermissionError("file locked")):
+                loaded = load_settings(p)
+            self.assertEqual(loaded.device_id, "keep-this-id")
+            self.assertEqual(loaded.device_name, "MyLaptop")
+            self.assertEqual(loaded.panic_hotkey, "Both")
+            self.assertEqual(loaded.settings_version, 2)
+
+    # ------------------------------------------------------------------
+    # M: disconnect() returns quickly and kills ADB even if pipe is completely hung
+    # ------------------------------------------------------------------
+    def test_M_disconnect_does_not_block_when_adb_pipe_is_hung(self) -> None:
+        block_write = threading.Event()
+        killed = threading.Event()
+
+        class _BlockedStdin:
+            def write(self, _data: bytes) -> int:
+                block_write.wait(timeout=10.0)
+                raise BrokenPipeError("killed")
+
+            def flush(self) -> None:
+                pass
+
+        class _StuckProc:
+            def __init__(self) -> None:
+                self.stdin = _BlockedStdin()
+                self._dead = False
+
+            def poll(self):
+                return -9 if self._dead else None
+
+            def terminate(self) -> None:
+                self._dead = True
+                killed.set()
+                block_write.set()
+
+            def kill(self) -> None:
+                self.terminate()
+
+            def wait(self, timeout=None):
+                return -9
+
+        bridge = AdbUhidBridge(
+            device_id="android-m",
+            serial="192.168.0.70:5555",
+            coalesce_interval_sec=0.0,
+            write_timeout_sec=5.0,
+        )
+        proc = _StuckProc()
+        bridge._proc = proc  # type: ignore[assignment]
+        bridge._connected = True
+        bridge._uhid_active = True
+        bridge._active_screen = True
+        bridge._start_writer_thread(proc)  # type: ignore[arg-type]
+
+        # Stall writer thread immediately, then call disconnect() BEFORE timeout triggers
+        bridge.send_mouse(MouseEventType.MOVE, MouseButton.NONE, 5, 5)
+        time.sleep(0.05)
+
+        t0 = time.monotonic()
+        bridge.disconnect()
+        elapsed = time.monotonic() - t0
+
+        self.assertLess(elapsed, 1.5)
+        self.assertTrue(killed.is_set())
+        self.assertFalse(bridge.is_connected)
+
+    # ------------------------------------------------------------------
+    # N: Oversized encrypted message does NOT advance AES-GCM cipher sequence
+    # ------------------------------------------------------------------
+    def test_N_oversized_encrypted_message_preserves_cipher_sequence(self) -> None:
+        from shared.crypto_auth import SessionCipher
+
+        s2c = b"S" * 32
+        c2s = b"C" * 32
+        srv_cipher = SessionCipher(send_key=s2c, recv_key=c2s, is_server=True)
+        cli_cipher = SessionCipher(send_key=c2s, recv_key=s2c, is_server=False)
+
+        s1, s2 = socket.socketpair()
+        try:
+            sess = ClientSession("dev-n", "SubN", "windows", s1, "127.0.0.1", 45102, 1, cipher=srv_cipher)
+            reader = TcpMessageReader(s2, cipher=cli_cipher)
+
+            # Frame 0 succeeds
+            self.assertTrue(sess.send_tcp(MessageType.HEARTBEAT_ACK, {"ts": 1}))
+            # Oversized frame (> 2 MiB) is rejected BEFORE encrypt_frame -> seq stays at 1!
+            self.assertFalse(sess.send_tcp(MessageType.CLIPBOARD_TEXT, {"text": "x" * (2 * 1024 * 1024)}))
+            self.assertFalse(sess.closed)
+            # Next valid frame MUST still decrypt cleanly with seq=1!
+            self.assertTrue(sess.send_tcp(MessageType.HEARTBEAT_ACK, {"ts": 2}))
+
+            s2.settimeout(1.0)
+            m1 = reader.recv_message()
+            m2 = reader.recv_message()
+            assert m1 is not None and m2 is not None
+            self.assertEqual(m1["payload"]["ts"], 1)
+            self.assertEqual(m2["payload"]["ts"], 2)
+        finally:
+            s1.close()
+            s2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

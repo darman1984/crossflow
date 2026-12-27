@@ -98,26 +98,38 @@ def load_settings(path: Optional[Path] = None) -> AppSettings:
     """Load settings from JSON, migrating legacy defaults and creating defaults if missing."""
     target = path or (get_default_data_dir() / "settings.json")
     if target.exists():
+        loaded: Optional[AppSettings] = None
+        migrated = False
         try:
             raw = json.loads(target.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 raw_ver = int(raw.get("settings_version", 1))
-                settings = AppSettings.from_dict(raw)
-                migrated = False
+                loaded = AppSettings.from_dict(raw)
                 # Migrate legacy v1 default ("ScrollLock" previously meant ScrollLock + Ctrl+Alt+Esc)
                 # so laptops without a ScrollLock key never lose Ctrl+Alt+Esc escape (Issue #1-B).
                 if raw_ver < 2:
-                    if (settings.panic_hotkey or "").strip().lower() == "scrolllock":
-                        settings.panic_hotkey = "Both"
-                    settings.settings_version = 2
+                    if (loaded.panic_hotkey or "").strip().lower() == "scrolllock":
+                        loaded.panic_hotkey = "Both"
+                    loaded.settings_version = 2
                     migrated = True
-                if migrated:
-                    save_settings(settings, target)
-                return settings
         except Exception:
-            pass
+            loaded = None
+
+        if loaded is not None:
+            # Isolate migration save errors so a transient PermissionError never resets
+            # the user's device_id or existing settings (Issue #1-L).
+            if migrated:
+                try:
+                    save_settings(loaded, target)
+                except Exception:
+                    pass
+            return loaded
+
     settings = AppSettings()
-    save_settings(settings, target)
+    try:
+        save_settings(settings, target)
+    except Exception:
+        pass
     return settings
 
 

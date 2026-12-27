@@ -186,6 +186,9 @@ def is_seq_newer(seq: int, last_seq: int) -> bool:
     return 0 < diff < 0x80000000
 
 
+ENCRYPTED_FRAME_OVERHEAD = 1 + 8 + 16  # 1B version + 8B seq + 16B AES-GCM tag
+
+
 def encode_tcp_message(
     msg_type: MessageType | str,
     payload: Optional[dict[str, Any]] = None,
@@ -197,10 +200,12 @@ def encode_tcp_message(
         "payload": payload if payload is not None else {},
     }
     body = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    # Validate max size BEFORE encrypting so rejected frames never advance cipher._send_seq (Issue #1-N)
+    projected_size = len(body) + (ENCRYPTED_FRAME_OVERHEAD if cipher is not None else 0)
+    if projected_size > MAX_TCP_MESSAGE_BYTES:
+        raise ProtocolError(f"TCP message exceeds max size ({projected_size} > {MAX_TCP_MESSAGE_BYTES})")
     if cipher is not None:
         body = cipher.encrypt_frame(body)
-    if len(body) > MAX_TCP_MESSAGE_BYTES:
-        raise ProtocolError(f"TCP message exceeds max size ({len(body)} > {MAX_TCP_MESSAGE_BYTES})")
     return struct.pack(TCP_HEADER_FORMAT, len(body)) + body
 
 
