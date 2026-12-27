@@ -1,4 +1,4 @@
-"""Windows client networking: LAN auto-discovery, PIN pairing, HMAC auth, heartbeat, and auto-reconnect."""
+"""Windows client networking: LAN auto-discovery, encrypted PIN pairing, mutual auth, AES-GCM TCP, and HMAC UDP."""
 
 from __future__ import annotations
 
@@ -26,9 +26,22 @@ from shared.config import (
     AppSettings,
     get_default_data_dir,
 )
-from shared.crypto_auth import compute_hmac
+from shared.crypto_auth import (
+    SessionCipher,
+    compute_mutual_client_hmac,
+    compute_mutual_server_hmac,
+    compute_pair_client_proof,
+    compute_pair_server_proof,
+    compute_x25519_shared_secret,
+    decrypt_psk_from_pairing,
+    derive_pairing_key,
+    derive_session_keys,
+    generate_ephemeral_keypair,
+    generate_nonce,
+    verify_hex_digest,
+)
 from shared.protocol import (
-    MOUSE_PACKET_SIZE,
+    AUTHENTICATED_MOUSE_PACKET_SIZE,
     MessageType,
     MouseButton,
     TcpMessageReader,
@@ -38,7 +51,7 @@ from shared.protocol import (
     is_seq_newer,
     send_tcp_message,
     set_exclusive_addr,
-    unpack_mouse_packet,
+    unpack_authenticated_mouse_packet,
 )
 
 logger = logging.getLogger(__name__)
@@ -154,7 +167,7 @@ def discover_servers(discovery_port: int = DISCOVERY_PORT, timeout: float = 2.0)
 
 
 class CrossFlowNetClient:
-    """Manages persistent connection to a CrossFlow server, UDP mouse reception, and clipboard sync."""
+    """Manages persistent encrypted connection to a CrossFlow server, authenticated UDP mouse, and clipboard sync."""
 
     def __init__(
         self,
@@ -184,10 +197,13 @@ class CrossFlowNetClient:
         self._status_detail = "대기 중"
 
         self._tcp_sock: Optional[socket.socket] = None
+        self._tcp_cipher: Optional[SessionCipher] = None
         self._tcp_send_lock = threading.Lock()
         self._udp_sock: Optional[socket.socket] = None
         self._udp_port: int = MOUSE_UDP_PORT
         self._session_tag: int = 0
+        self._udp_mac_key: bytes = b""
+        self._connected_server_ip: str = ""
         self._last_mouse_seq: int = -1
         self._last_pong_ts: float = 0.0
 
@@ -281,7 +297,7 @@ class CrossFlowNetClient:
         self._set_status("disconnected", "저장된 페어링 초기화됨")
 
     def pair_with_server(self, server_ip: str, control_port: int, pin: str) -> tuple[bool, str]:
-        """Perform 6-digit PIN pairing against a CrossFlow server and store the issued PSK."""
+        """Perform PIN-bound X25519 pairing without sending PIN or PSK in plaintext (#13)."""
         udp_port = self._bind_udp_socket()
         sw, sh, dpi = self.injector.get_primary_screen_meta()
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -294,11 +310,34 @@ class CrossFlowNetClient:
             if not challenge or challenge.get("type") != MessageType.AUTH_CHALLENGE:
                 return False, "서버 핸드셰이크 응답이 올바르지 않습니다."
 
+            cp = challenge.get("payload", {})
+            server_nonce = str(cp.get("nonce", "")).strip()
+            server_ephem_pub = str(cp.get("server_ephem_pub", "")).strip()
+            server_id = str(cp.get("server_id", "")).strip()
+            if not server_nonce or not server_ephem_pub:
+                return False, "서버가 보안 페어링(프로토콜 v2)을 지원하지 않습니다."
+
+            client_ephem_priv, client_ephem_pub = generate_ephemeral_keypair()
+            client_nonce = generate_nonce()
+            shared_secret = compute_x25519_shared_secret(client_ephem_priv, server_ephem_pub)
+            pair_key = derive_pairing_key(shared_secret, pin, server_nonce, client_nonce)
+            pin_proof = compute_pair_client_proof(
+                pair_key,
+                server_nonce,
+                client_nonce,
+                server_ephem_pub,
+                client_ephem_pub,
+                self.settings.device_id,
+            )
+
+            # NOTE: Plaintext PIN is NEVER transmitted over the network (#13)
             send_tcp_message(
                 sock,
                 MessageType.PAIR_REQUEST,
                 {
-                    "pin": pin.strip(),
+                    "client_nonce": client_nonce,
+                    "client_ephem_pub": client_ephem_pub,
+                    "pin_proof": pin_proof,
                     "device_id": self.settings.device_id,
                     "device_name": self.settings.device_name,
                     "device_type": "windows",
@@ -316,16 +355,36 @@ class CrossFlowNetClient:
             if not p.get("accepted"):
                 return False, str(p.get("reason", "페어링이 거절되었습니다."))
 
+            resp_server_id = str(p.get("server_id", server_id))
+            expected_server_proof = compute_pair_server_proof(
+                pair_key,
+                server_nonce,
+                client_nonce,
+                server_ephem_pub,
+                client_ephem_pub,
+                resp_server_id,
+                self.settings.device_id,
+            )
+            if not verify_hex_digest(expected_server_proof, str(p.get("server_proof", ""))):
+                return False, "서버 페어링 증명 검증 실패 (위조된 서버 의심)"
+
+            encrypted_psk = str(p.get("encrypted_psk", ""))
+            aad = f"{server_nonce}:{client_nonce}:{resp_server_id}:{self.settings.device_id}".encode("utf-8")
+            try:
+                psk = decrypt_psk_from_pairing(pair_key, encrypted_psk, aad)
+            except Exception:
+                return False, "암호화된 PSK 복호화 실패"
+
             cred = ClientCredential(
-                server_id=str(p.get("server_id", "")),
+                server_id=resp_server_id,
                 server_name=str(p.get("server_name", server_ip)),
                 server_ip=server_ip.strip(),
                 control_port=int(control_port),
-                psk=str(p.get("psk", "")),
+                psk=psk,
             )
             self.cred_store.save(cred)
             self.set_target_server(cred.server_ip, cred.control_port)
-            return True, f"{cred.server_name} ({cred.server_ip}) 페어링 완료"
+            return True, f"{cred.server_name} ({cred.server_ip}) 보안 페어링 완료"
         except Exception as exc:
             return False, f"서버 연결 실패: {exc}"
         finally:
@@ -337,13 +396,13 @@ class CrossFlowNetClient:
     def _send_tcp(self, msg_type: MessageType | str, payload: Optional[dict[str, Any]] = None) -> bool:
         with self._tcp_send_lock:
             sock = self._tcp_sock
+            cipher = self._tcp_cipher
             if sock is None:
                 return False
             try:
-                send_tcp_message(sock, msg_type, payload)
+                send_tcp_message(sock, msg_type, payload, cipher=cipher)
                 return True
             except Exception:
-                # Close socket on partial/failed write so stream never desyncs (#7)
                 self._connected = False
                 try:
                     sock.close()
@@ -355,6 +414,9 @@ class CrossFlowNetClient:
         with self._lock:
             sock = self._tcp_sock
             self._tcp_sock = None
+            self._tcp_cipher = None
+            self._udp_mac_key = b""
+            self._connected_server_ip = ""
             self._connected = False
         if sock is not None:
             try:
@@ -463,7 +525,6 @@ class CrossFlowNetClient:
                 continue
             else:
                 consecutive_failures += 1
-                # If connection fails repeatedly, server IP may have changed -> re-discover by server_id (#8)
                 if consecutive_failures >= 2 and cred.server_id:
                     self._set_status("searching", "서버 IP 변경 확인을 위해 LAN 재탐색 중...")
                     matched = self.rediscover_paired_server(timeout=1.5)
@@ -489,6 +550,7 @@ class CrossFlowNetClient:
         try:
             sock.connect((server_ip, int(control_port)))
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            peer_ip = sock.getpeername()[0]
             reader = TcpMessageReader(sock)
 
             challenge = reader.recv_message()
@@ -496,10 +558,27 @@ class CrossFlowNetClient:
                 return False, False, "서버 핸드셰이크 실패"
 
             cp = challenge.get("payload", {})
-            nonce = str(cp.get("nonce", ""))
+            server_nonce = str(cp.get("nonce", "")).strip()
+            server_ephem_pub = str(cp.get("server_ephem_pub", "")).strip()
+            server_id = str(cp.get("server_id", "")).strip()
             server_name = str(cp.get("server_name", server_ip))
+
+            if not server_nonce or not server_ephem_pub:
+                return False, False, "서버가 보안 프로토콜(v2)을 지원하지 않습니다."
+            if cred.server_id and server_id != cred.server_id:
+                return False, False, "페어링된 서버 ID와 일치하지 않습니다."
+
+            client_ephem_priv, client_ephem_pub = generate_ephemeral_keypair()
+            client_nonce = generate_nonce()
             sw, sh, dpi = self.injector.get_primary_screen_meta()
-            sig = compute_hmac(cred.psk, nonce, self.settings.device_id)
+            sig = compute_mutual_client_hmac(
+                cred.psk,
+                server_nonce,
+                client_nonce,
+                server_ephem_pub,
+                client_ephem_pub,
+                self.settings.device_id,
+            )
 
             send_tcp_message(
                 sock,
@@ -508,6 +587,8 @@ class CrossFlowNetClient:
                     "device_id": self.settings.device_id,
                     "device_name": self.settings.device_name,
                     "device_type": "windows",
+                    "client_nonce": client_nonce,
+                    "client_ephem_pub": client_ephem_pub,
                     "nonce_hmac": sig,
                     "udp_port": self._udp_port,
                     "screen_width": sw,
@@ -524,15 +605,37 @@ class CrossFlowNetClient:
             if not ap.get("accepted"):
                 return False, bool(ap.get("need_pairing", False)), str(ap.get("reason", "인증 거부"))
 
+            # CRITICAL (#14): Verify server proves knowledge of PSK via mutual server_hmac!
+            expected_server_hmac = compute_mutual_server_hmac(
+                cred.psk,
+                server_nonce,
+                client_nonce,
+                server_ephem_pub,
+                client_ephem_pub,
+                server_id,
+                self.settings.device_id,
+            )
+            if not verify_hex_digest(expected_server_hmac, str(ap.get("server_hmac", ""))):
+                logger.warning("Server mutual authentication failed for %s! Rejecting fake server.", peer_ip)
+                return False, False, "서버 상호 인증 실패 (위조된 서버 의심)"
+
+            shared_secret = compute_x25519_shared_secret(client_ephem_priv, server_ephem_pub)
+            keys = derive_session_keys(shared_secret, cred.psk, server_nonce, client_nonce, self.settings.device_id)
+            cipher = SessionCipher(send_key=keys.c2s_tcp_key, recv_key=keys.s2c_tcp_key, is_server=False)
+            reader.set_cipher(cipher)
+
             with self._lock:
                 self._tcp_sock = sock
+                self._tcp_cipher = cipher
+                self._udp_mac_key = keys.udp_mac_key
+                self._connected_server_ip = peer_ip
                 self._connected = True
                 self._session_tag = int(ap.get("session_tag", 0))
                 self._last_mouse_seq = -1
                 self._last_pong_ts = time.monotonic()
 
-            self._set_status("connected", f"연결됨: {server_name} ({server_ip})")
-            logger.info("Connected to CrossFlow server %s (%s)", server_name, server_ip)
+            self._set_status("connected", f"보안 연결됨: {server_name} ({server_ip})")
+            logger.info("Connected to CrossFlow server %s (%s) with AES-256-GCM + UDP MAC", server_name, server_ip)
 
             hb_stop = threading.Event()
             hb_thread = threading.Thread(target=self._heartbeat_loop, args=(hb_stop,), daemon=True)
@@ -585,7 +688,7 @@ class CrossFlowNetClient:
             self._set_status("controlling", "메인 PC에서 제어 중")
         elif mtype == MessageType.PANIC_RELEASE:
             self.injector.leave_screen()
-            self._set_status("connected", "연결됨 (대기)")
+            self._set_status("connected", "보안 연결됨 (대기)")
         elif mtype == MessageType.RELEASE_ALL_KEYS:
             self.injector.release_all_inputs()
         elif mtype == MessageType.MOUSE_BUTTON:
@@ -614,8 +717,7 @@ class CrossFlowNetClient:
                 time.sleep(0.1)
                 continue
             try:
-                # 2048B buffer avoids WSAEMSGSIZE (10040) on unexpected large datagrams (#3)
-                data, _addr = sock.recvfrom(2048)
+                data, addr = sock.recvfrom(2048)
                 consecutive_errors = 0
             except socket.timeout:
                 continue
@@ -628,10 +730,20 @@ class CrossFlowNetClient:
                     time.sleep(0.05)
                 continue
 
-            if not self._connected or len(data) != MOUSE_PACKET_SIZE:
+            if not self._connected:
+                continue
+
+            # 1) Verify sender IP matches authenticated TCP server IP (#15)
+            expected_ip = self._connected_server_ip
+            if not expected_ip or addr[0] != expected_ip:
+                continue
+
+            # 2) Verify 8-byte session-keyed HMAC-SHA256 MAC BEFORE touching _last_mouse_seq (#15)
+            mac_key = self._udp_mac_key
+            if not mac_key or len(data) != AUTHENTICATED_MOUSE_PACKET_SIZE:
                 continue
             try:
-                pkt = unpack_mouse_packet(data)
+                pkt = unpack_authenticated_mouse_packet(data, mac_key)
             except Exception:
                 continue
 
@@ -639,6 +751,7 @@ class CrossFlowNetClient:
                 continue
             if not is_seq_newer(pkt.seq, self._last_mouse_seq):
                 continue
+            # 3) Update sequence number ONLY after IP + cryptographic MAC verification succeeded
             self._last_mouse_seq = pkt.seq
 
             returned = self.injector.inject_mouse(pkt)
@@ -648,4 +761,4 @@ class CrossFlowNetClient:
                     MessageType.LEAVE_SCREEN,
                     {"edge": return_edge, "norm_pos": round(norm_pos, 4)},
                 )
-                self._set_status("connected", "연결됨 (메인 PC로 복귀)")
+                self._set_status("connected", "보안 연결됨 (메인 PC로 복귀)")

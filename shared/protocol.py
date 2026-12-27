@@ -15,6 +15,7 @@ from enum import IntEnum, StrEnum
 from typing import Any, Optional
 
 from .config import MAX_TCP_MESSAGE_BYTES
+from .crypto_auth import UDP_MAC_SIZE, SessionCipher, compute_udp_mac, verify_udp_mac
 
 # Exact 11-byte binary mouse packet layout:
 #   packet_type (uint8,  1B)
@@ -23,10 +24,12 @@ from .config import MAX_TCP_MESSAGE_BYTES
 #   dy          (int16,  2B)
 #   seq         (uint32, 4B)
 #   session_tag (uint8,  1B)
-# Total = 11 bytes.
+# Total = 11 bytes. Authenticated UDP packet = 11B + 8B HMAC-SHA256 = 19 bytes (#15).
 MOUSE_PACKET_FORMAT = ">BBhhIB"
 MOUSE_PACKET_SIZE = struct.calcsize(MOUSE_PACKET_FORMAT)
 assert MOUSE_PACKET_SIZE == 11, f"Expected 11-byte mouse packet, got {MOUSE_PACKET_SIZE}"
+AUTHENTICATED_MOUSE_PACKET_SIZE = MOUSE_PACKET_SIZE + UDP_MAC_SIZE
+assert AUTHENTICATED_MOUSE_PACKET_SIZE == 19
 
 TCP_HEADER_FORMAT = ">I"
 TCP_HEADER_SIZE = struct.calcsize(TCP_HEADER_FORMAT)
@@ -149,6 +152,32 @@ def unpack_mouse_packet(data: bytes) -> MousePacket:
     )
 
 
+def pack_authenticated_mouse_packet(
+    event_type: MouseEventType | int,
+    button: MouseButton | int,
+    dx: int,
+    dy: int,
+    seq: int,
+    session_tag: int,
+    udp_mac_key: bytes,
+) -> bytes:
+    """Serialize a 19-byte authenticated mouse packet (11B payload + 8B HMAC-SHA256, #15)."""
+    raw = pack_mouse_packet(event_type, button, dx, dy, seq, session_tag)
+    return raw + compute_udp_mac(udp_mac_key, raw)
+
+
+def unpack_authenticated_mouse_packet(data: bytes, udp_mac_key: bytes) -> MousePacket:
+    """Verify 8-byte MAC in constant time and deserialize a 19-byte mouse packet (#15)."""
+    if len(data) != AUTHENTICATED_MOUSE_PACKET_SIZE:
+        raise ProtocolError(
+            f"Invalid authenticated mouse packet length: expected {AUTHENTICATED_MOUSE_PACKET_SIZE}, got {len(data)}"
+        )
+    raw, mac = data[:MOUSE_PACKET_SIZE], data[MOUSE_PACKET_SIZE:]
+    if not verify_udp_mac(udp_mac_key, raw, mac):
+        raise ProtocolError("UDP mouse packet MAC verification failed")
+    return unpack_mouse_packet(raw)
+
+
 def is_seq_newer(seq: int, last_seq: int) -> bool:
     """Compare uint32 sequence numbers with wraparound awareness."""
     if last_seq < 0:
@@ -157,13 +186,19 @@ def is_seq_newer(seq: int, last_seq: int) -> bool:
     return 0 < diff < 0x80000000
 
 
-def encode_tcp_message(msg_type: MessageType | str, payload: Optional[dict[str, Any]] = None) -> bytes:
-    """Encode a JSON message with a 4-byte big-endian length header."""
+def encode_tcp_message(
+    msg_type: MessageType | str,
+    payload: Optional[dict[str, Any]] = None,
+    cipher: Optional[SessionCipher] = None,
+) -> bytes:
+    """Encode a JSON message with a 4-byte big-endian length header (optionally AES-256-GCM encrypted)."""
     envelope = {
         "type": str(msg_type),
         "payload": payload if payload is not None else {},
     }
     body = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if cipher is not None:
+        body = cipher.encrypt_frame(body)
     if len(body) > MAX_TCP_MESSAGE_BYTES:
         raise ProtocolError(f"TCP message exceeds max size ({len(body)} > {MAX_TCP_MESSAGE_BYTES})")
     return struct.pack(TCP_HEADER_FORMAT, len(body)) + body
@@ -215,10 +250,20 @@ def recv_tcp_message(sock: socket.socket) -> Optional[dict[str, Any]]:
 class TcpMessageReader:
     """Stateful per-connection framed TCP reader resilient to socket timeouts and partial reads."""
 
-    def __init__(self, sock: socket.socket, chunk_size: int = 4096) -> None:
+    def __init__(
+        self,
+        sock: socket.socket,
+        chunk_size: int = 4096,
+        cipher: Optional[SessionCipher] = None,
+    ) -> None:
         self._sock = sock
         self._chunk_size = max(512, int(chunk_size))
         self._buf = bytearray()
+        self._cipher = cipher
+
+    def set_cipher(self, cipher: SessionCipher) -> None:
+        """Enable AES-256-GCM decryption for all subsequent frames on this connection (#13)."""
+        self._cipher = cipher
 
     def _try_pop_message(self) -> Optional[dict[str, Any]]:
         if len(self._buf) < TCP_HEADER_SIZE:
@@ -231,6 +276,11 @@ class TcpMessageReader:
             return None
         body = bytes(self._buf[TCP_HEADER_SIZE:total])
         del self._buf[:total]
+        if self._cipher is not None:
+            try:
+                body = self._cipher.decrypt_frame(body)
+            except Exception as exc:
+                raise ProtocolError(f"Encrypted TCP frame decryption failed: {exc}") from exc
         return decode_tcp_payload(body)
 
     def recv_message(self) -> Optional[dict[str, Any]]:
@@ -255,9 +305,10 @@ def send_tcp_message(
     sock: socket.socket,
     msg_type: MessageType | str,
     payload: Optional[dict[str, Any]] = None,
+    cipher: Optional[SessionCipher] = None,
 ) -> None:
     """Encode and transmit a single framed JSON message over TCP."""
-    frame = encode_tcp_message(msg_type, payload)
+    frame = encode_tcp_message(msg_type, payload, cipher=cipher)
     sock.sendall(frame)
 
 

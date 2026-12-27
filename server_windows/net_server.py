@@ -1,4 +1,4 @@
-"""CrossFlow server networking: UDP discovery (45100), TCP control (45101), UDP mouse (45102)."""
+"""CrossFlow server networking: UDP discovery (45100), encrypted TCP control (45101), authenticated UDP mouse (45102)."""
 
 from __future__ import annotations
 
@@ -20,10 +20,20 @@ from shared.config import (
 )
 from shared.crypto_auth import (
     PairingManager,
+    SessionCipher,
+    compute_mutual_client_hmac,
+    compute_mutual_server_hmac,
+    compute_pair_client_proof,
+    compute_pair_server_proof,
+    compute_x25519_shared_secret,
+    derive_pairing_key,
+    derive_session_keys,
     derive_session_tag,
+    encrypt_psk_for_pairing,
+    generate_ephemeral_keypair,
     generate_nonce,
     generate_psk,
-    verify_hmac,
+    verify_hex_digest,
 )
 from shared.device_store import DeviceRecord, DeviceStore, TopologyStore
 from shared.protocol import (
@@ -34,6 +44,7 @@ from shared.protocol import (
     decode_discovery_packet,
     disable_udp_connreset,
     encode_discovery_packet,
+    pack_authenticated_mouse_packet,
     pack_mouse_packet,
     send_tcp_message,
     set_exclusive_addr,
@@ -69,6 +80,8 @@ class ClientSession:
     ip: str
     udp_port: int
     session_tag: int
+    cipher: Optional[SessionCipher] = None
+    udp_mac_key: bytes = b""
     last_heartbeat: float = field(default_factory=time.monotonic)
     send_lock: threading.Lock = field(default_factory=threading.Lock)
     mouse_seq: int = 0
@@ -80,10 +93,9 @@ class ClientSession:
             if self.closed:
                 return False
             try:
-                send_tcp_message(self.sock, msg_type, payload)
+                send_tcp_message(self.sock, msg_type, payload, cipher=self.cipher)
                 return True
             except Exception:
-                # Close socket on partial/failed write so stream framing never desyncs (#7)
                 self.closed = True
                 try:
                     self.sock.close()
@@ -93,7 +105,7 @@ class ClientSession:
 
 
 class CrossFlowNetServer:
-    """Multi-channel network server managing LAN discovery, PIN pairing, HMAC sessions, and UDP mouse."""
+    """Multi-channel network server with X25519 pairing, mutual auth, AES-256-GCM TCP, and HMAC UDP."""
 
     def __init__(
         self,
@@ -174,7 +186,6 @@ class CrossFlowNetServer:
             return
         self._running = True
 
-        # UDP mouse sender socket (port 45102)
         self._udp_mouse_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         set_exclusive_addr(self._udp_mouse_sock)
         disable_udp_connreset(self._udp_mouse_sock)
@@ -229,7 +240,6 @@ class CrossFlowNetServer:
         self._threads.clear()
 
     def restart(self) -> None:
-        """Restart network listeners (e.g., when user updates ports in Settings GUI, #16)."""
         self.stop()
         self.start()
 
@@ -238,7 +248,6 @@ class CrossFlowNetServer:
             sess = self._sessions.get(device_id)
             is_active = self._active_target_id == device_id
 
-        # Notify active client lost BEFORE removing session/active_target so release messages can be sent (#5, #9)
         if is_active and self.on_active_client_lost:
             self.on_active_client_lost(device_id, reason)
 
@@ -306,7 +315,6 @@ class CrossFlowNetServer:
             vbridge = self._virtual_targets.get(target_id)
 
         if sess is not None and not sess.closed:
-            # Deliver mouse button DOWN/UP reliably over TCP so releases are never lost (#4)
             if event_type in (MouseEventType.BUTTON_DOWN, MouseEventType.BUTTON_UP):
                 sess.send_tcp(
                     MessageType.MOUSE_BUTTON,
@@ -318,7 +326,12 @@ class CrossFlowNetServer:
                 return
             if self._udp_mouse_sock is not None:
                 sess.mouse_seq = (sess.mouse_seq + 1) & 0xFFFFFFFF
-                pkt = pack_mouse_packet(event_type, button, dx, dy, sess.mouse_seq, sess.session_tag)
+                if sess.udp_mac_key:
+                    pkt = pack_authenticated_mouse_packet(
+                        event_type, button, dx, dy, sess.mouse_seq, sess.session_tag, sess.udp_mac_key
+                    )
+                else:
+                    pkt = pack_mouse_packet(event_type, button, dx, dy, sess.mouse_seq, sess.session_tag)
                 try:
                     self._udp_mouse_sock.sendto(pkt, (sess.ip, sess.udp_port))
                 except Exception as exc:
@@ -406,7 +419,6 @@ class CrossFlowNetServer:
             except socket.timeout:
                 continue
             except OSError as exc:
-                # Only exit loop on shutdown or explicitly closed socket (#3)
                 if not self._running or sock.fileno() == -1 or exc.errno in _CLOSED_SOCKET_ERRNOS:
                     break
                 consecutive_errors += 1
@@ -474,14 +486,17 @@ class CrossFlowNetServer:
         reader = TcpMessageReader(conn)
         try:
             conn.settimeout(10.0)
-            nonce = generate_nonce()
+            server_nonce = generate_nonce()
+            server_ephem_priv, server_ephem_pub = generate_ephemeral_keypair()
             send_tcp_message(
                 conn,
                 MessageType.AUTH_CHALLENGE,
                 {
-                    "nonce": nonce,
+                    "protocol_version": 2,
+                    "nonce": server_nonce,
                     "server_id": self.settings.device_id,
                     "server_name": self.settings.device_name,
+                    "server_ephem_pub": server_ephem_pub,
                 },
             )
 
@@ -493,9 +508,14 @@ class CrossFlowNetServer:
             payload = first.get("payload", {})
 
             if mtype == MessageType.PAIR_REQUEST:
-                session = self._process_pair_request(conn, client_ip, nonce, payload)
+                self._process_pair_request(
+                    conn, client_ip, server_nonce, server_ephem_priv, server_ephem_pub, payload
+                )
+                return
             elif mtype == MessageType.AUTH_RESPONSE:
-                session = self._process_auth_response(conn, client_ip, nonce, payload)
+                session = self._process_auth_response(
+                    conn, client_ip, server_nonce, server_ephem_priv, server_ephem_pub, payload
+                )
             else:
                 send_tcp_message(
                     conn,
@@ -506,6 +526,10 @@ class CrossFlowNetServer:
 
             if session is None:
                 return
+
+            # Enable AES-256-GCM decryption for all post-handshake frames (#13)
+            if session.cipher is not None:
+                reader.set_cipher(session.cipher)
 
             with self._lock:
                 old = self._sessions.get(session.device_id)
@@ -518,7 +542,7 @@ class CrossFlowNetServer:
                     pass
             self._notify_clients_changed()
             logger.info(
-                "Client connected: %s (%s @ %s:%d)",
+                "Client authenticated (v2 AES-GCM): %s (%s @ %s:%d)",
                 session.device_name,
                 session.device_id,
                 client_ip,
@@ -560,27 +584,54 @@ class CrossFlowNetServer:
         self,
         conn: socket.socket,
         client_ip: str,
-        nonce: str,
+        server_nonce: str,
+        server_ephem_priv: Any,
+        server_ephem_pub: str,
         payload: dict[str, Any],
-    ) -> Optional[ClientSession]:
-        pin = str(payload.get("pin", ""))
+    ) -> None:
+        """Process PIN-bound X25519 pairing without transmitting PIN or PSK in plaintext (#13)."""
         device_id = str(payload.get("device_id", "")).strip()
         device_name = str(payload.get("device_name", "Windows-Client")).strip() or "Windows-Client"
         device_type = str(payload.get("device_type", "windows")).strip() or "windows"
-        udp_port = int(payload.get("udp_port", self.settings.mouse_port))
+        client_nonce = str(payload.get("client_nonce", "")).strip()
+        client_ephem_pub = str(payload.get("client_ephem_pub", "")).strip()
+        pin_proof = str(payload.get("pin_proof", "")).strip()
         screen_w = int(payload.get("screen_width", 1920))
         screen_h = int(payload.get("screen_height", 1080))
         dpi_scale = float(payload.get("dpi_scale", 1.0))
 
-        if not device_id:
-            send_tcp_message(conn, MessageType.PAIR_RESPONSE, {"accepted": False, "reason": "잘못된 기기 ID"})
-            return None
+        if not device_id or not client_nonce or not client_ephem_pub or not pin_proof:
+            send_tcp_message(
+                conn,
+                MessageType.PAIR_RESPONSE,
+                {"accepted": False, "reason": "보안 페어링 파라미터가 누락되었습니다. (프로토콜 v2 필요)"},
+            )
+            return
 
-        ok, reason = self.pairing_manager.verify_pin(pin)
-        if not ok:
+        try:
+            shared_secret = compute_x25519_shared_secret(server_ephem_priv, client_ephem_pub)
+        except Exception:
+            send_tcp_message(conn, MessageType.PAIR_RESPONSE, {"accepted": False, "reason": "잘못된 공개키입니다."})
+            return
+
+        derived_pair_key_holder: list[bytes] = []
+
+        def _check_pin(active_pin: str) -> bool:
+            pk = derive_pairing_key(shared_secret, active_pin, server_nonce, client_nonce)
+            expected_proof = compute_pair_client_proof(
+                pk, server_nonce, client_nonce, server_ephem_pub, client_ephem_pub, device_id
+            )
+            if verify_hex_digest(expected_proof, pin_proof):
+                derived_pair_key_holder.append(pk)
+                return True
+            return False
+
+        ok, reason, _matched_pin = self.pairing_manager.verify_with_pin(_check_pin)
+        if not ok or not derived_pair_key_holder:
             send_tcp_message(conn, MessageType.PAIR_RESPONSE, {"accepted": False, "reason": reason})
-            return None
+            return
 
+        pair_key = derived_pair_key_holder[0]
         psk = generate_psk()
         rec = DeviceRecord(
             device_id=device_id,
@@ -595,40 +646,46 @@ class CrossFlowNetServer:
         )
         self.device_store.add_or_update(rec)
         self.topology_store.ensure_device_node(rec)
+        self._notify_clients_changed()
 
-        tag = derive_session_tag(psk, nonce)
+        aad = f"{server_nonce}:{client_nonce}:{self.settings.device_id}:{device_id}".encode("utf-8")
+        encrypted_psk = encrypt_psk_for_pairing(pair_key, psk, aad)
+        server_proof = compute_pair_server_proof(
+            pair_key,
+            server_nonce,
+            client_nonce,
+            server_ephem_pub,
+            client_ephem_pub,
+            self.settings.device_id,
+            device_id,
+        )
         send_tcp_message(
             conn,
             MessageType.PAIR_RESPONSE,
             {
                 "accepted": True,
                 "reason": "페어링 완료",
-                "psk": psk,
+                "encrypted_psk": encrypted_psk,
+                "server_proof": server_proof,
                 "server_id": self.settings.device_id,
                 "server_name": self.settings.device_name,
-                "session_tag": tag,
-                "udp_port": udp_port,
             },
-        )
-        return ClientSession(
-            device_id=device_id,
-            device_name=device_name,
-            device_type=device_type,
-            sock=conn,
-            ip=client_ip,
-            udp_port=udp_port,
-            session_tag=tag,
         )
 
     def _process_auth_response(
         self,
         conn: socket.socket,
         client_ip: str,
-        nonce: str,
+        server_nonce: str,
+        server_ephem_priv: Any,
+        server_ephem_pub: str,
         payload: dict[str, Any],
     ) -> Optional[ClientSession]:
+        """Verify client HMAC, issue server mutual-auth HMAC, and derive AES-GCM + UDP MAC keys (#13, #14, #15)."""
         device_id = str(payload.get("device_id", "")).strip()
-        signature = str(payload.get("nonce_hmac", ""))
+        client_nonce = str(payload.get("client_nonce", "")).strip()
+        client_ephem_pub = str(payload.get("client_ephem_pub", "")).strip()
+        signature = str(payload.get("nonce_hmac", "")).strip()
         udp_port = int(payload.get("udp_port", self.settings.mouse_port))
         screen_w = int(payload.get("screen_width", 0))
         screen_h = int(payload.get("screen_height", 0))
@@ -651,11 +708,32 @@ class CrossFlowNetServer:
             )
             return None
 
-        if not verify_hmac(rec.psk, nonce, device_id, signature):
+        if not client_nonce or not client_ephem_pub:
+            send_tcp_message(
+                conn,
+                MessageType.AUTH_RESULT,
+                {"accepted": False, "reason": "프로토콜 v2 인증 파라미터 누락", "need_pairing": False},
+            )
+            return None
+
+        expected_client_hmac = compute_mutual_client_hmac(
+            rec.psk, server_nonce, client_nonce, server_ephem_pub, client_ephem_pub, device_id
+        )
+        if not verify_hex_digest(expected_client_hmac, signature):
             send_tcp_message(
                 conn,
                 MessageType.AUTH_RESULT,
                 {"accepted": False, "reason": "인증 토큰(HMAC)이 일치하지 않습니다.", "need_pairing": True},
+            )
+            return None
+
+        try:
+            shared_secret = compute_x25519_shared_secret(server_ephem_priv, client_ephem_pub)
+        except Exception:
+            send_tcp_message(
+                conn,
+                MessageType.AUTH_RESULT,
+                {"accepted": False, "reason": "잘못된 클라이언트 공개키", "need_pairing": False},
             )
             return None
 
@@ -669,17 +747,30 @@ class CrossFlowNetServer:
         if updated:
             self.topology_store.ensure_device_node(updated)
 
-        tag = derive_session_tag(rec.psk, nonce)
+        keys = derive_session_keys(shared_secret, rec.psk, server_nonce, client_nonce, device_id)
+        server_hmac = compute_mutual_server_hmac(
+            rec.psk,
+            server_nonce,
+            client_nonce,
+            server_ephem_pub,
+            client_ephem_pub,
+            self.settings.device_id,
+            device_id,
+        )
+        tag = derive_session_tag(rec.psk, f"{server_nonce}:{client_nonce}")
+
         send_tcp_message(
             conn,
             MessageType.AUTH_RESULT,
             {
                 "accepted": True,
                 "reason": "인증 성공",
+                "server_hmac": server_hmac,
                 "session_tag": tag,
                 "udp_port": udp_port,
             },
         )
+        cipher = SessionCipher(send_key=keys.s2c_tcp_key, recv_key=keys.c2s_tcp_key, is_server=True)
         return ClientSession(
             device_id=rec.device_id,
             device_name=rec.name,
@@ -688,6 +779,8 @@ class CrossFlowNetServer:
             ip=client_ip,
             udp_port=udp_port,
             session_tag=tag,
+            cipher=cipher,
+            udp_mac_key=keys.udp_mac_key,
         )
 
     def _dispatch_client_message(self, session: ClientSession, msg: dict[str, Any]) -> None:
@@ -724,7 +817,6 @@ class CrossFlowNetServer:
                 self._notify_clients_changed()
 
     def check_watchdog_once(self) -> None:
-        """Single watchdog evaluation step (inspects both TCP sessions and virtual targets, #1 & #5)."""
         timeout = max(0.5, float(self.settings.heartbeat_timeout_sec or HEARTBEAT_TIMEOUT_SEC))
         now = time.monotonic()
         timed_out_active: Optional[str] = None
@@ -741,15 +833,12 @@ class CrossFlowNetServer:
                     if elapsed > timeout * 2.5:
                         stale_ids.append(did)
 
-            # Check active virtual target (e.g. Android ADB UHID bridge) (#1)
             active_id = self._active_target_id
             if active_id and active_id in self._virtual_targets:
                 vbridge = self._virtual_targets[active_id]
                 if not vbridge.is_connected:
                     lost_virtual_active = active_id
 
-        # IMPORTANT (#5): Do NOT clear _active_target_id before callback so panic_release
-        # can send RELEASE_ALL_KEYS / PANIC_RELEASE to the timed-out client first!
         if timed_out_active:
             logger.warning("Active client %s heartbeat timeout (>%.1fs) -> Panic Switch!", timed_out_active, timeout)
             if self.on_active_client_lost:

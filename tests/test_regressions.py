@@ -48,6 +48,7 @@ from shared.protocol import (
     TcpMessageReader,
     encode_discovery_packet,
     encode_tcp_message,
+    pack_authenticated_mouse_packet,
     pack_mouse_packet,
     recv_tcp_message,
 )
@@ -138,6 +139,8 @@ class TestIssue1Regressions(unittest.TestCase):
         received_moves: list[tuple[int, int]] = []
         done = threading.Event()
 
+        mac_key = b"K" * 32
+
         class _FlakyUdpSocket:
             def __init__(self) -> None:
                 self._step = 0
@@ -153,7 +156,10 @@ class TestIssue1Regressions(unittest.TestCase):
                 if self._step == 2:
                     raise OSError(10040, "WSAEMSGSIZE")
                 if self._step == 3:
-                    return pack_mouse_packet(MouseEventType.MOVE, MouseButton.NONE, 12, -5, 1, 7), ("127.0.0.1", 45102)
+                    return (
+                        pack_authenticated_mouse_packet(MouseEventType.MOVE, MouseButton.NONE, 12, -5, 1, 7, mac_key),
+                        ("127.0.0.1", 45102),
+                    )
                 done.set()
                 raise socket.timeout()
 
@@ -168,6 +174,8 @@ class TestIssue1Regressions(unittest.TestCase):
             cli._running = True
             cli._connected = True
             cli._session_tag = 7
+            cli._udp_mac_key = mac_key
+            cli._connected_server_ip = "127.0.0.1"
             cli._udp_sock = _FlakyUdpSocket()  # type: ignore[assignment]
             cli.injector.inject_mouse = lambda pkt: (received_moves.append((pkt.dx, pkt.dy)), None)[1]  # type: ignore[method-assign]
 
