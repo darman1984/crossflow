@@ -6,6 +6,7 @@ import errno
 import json
 import logging
 import os
+import queue
 import socket
 import threading
 import time
@@ -15,6 +16,9 @@ from typing import Any, Callable, Optional
 
 from client_windows.input_injector import WindowsInputInjector
 from server_windows.clipboard_sync import ClipboardSyncManager, sanitize_clipboard_text
+from server_windows.edge_detector import EdgeDetector
+from server_windows.input_hook import LowLevelInputHook
+from server_windows.monitor_info import compute_virtual_bounds, get_monitors, get_primary_monitor
 from shared.config import (
     CONTROL_PORT,
     DISCOVERY_PORT,
@@ -41,10 +45,12 @@ from shared.crypto_auth import (
     generate_nonce,
     verify_hex_digest,
 )
+from shared.device_store import SERVER_NODE_ID, TopologyNode
 from shared.protocol import (
     AUTHENTICATED_MOUSE_PACKET_SIZE,
     MessageType,
     MouseButton,
+    MouseEventType,
     ProtocolError,
     TcpMessageReader,
     decode_discovery_packet,
@@ -52,6 +58,7 @@ from shared.protocol import (
     encode_discovery_packet,
     encode_tcp_message,
     is_seq_newer,
+    pack_authenticated_mouse_packet,
     send_tcp_message,
     set_exclusive_addr,
     unpack_authenticated_mouse_packet,
@@ -189,6 +196,7 @@ class CrossFlowNetClient:
         on_status_changed: Optional[Callable[[str, str], None]] = None,
         on_pairing_needed: Optional[Callable[[str, str, int, str], None]] = None,
         discover_fn: Optional[Callable[[int, float], list[DiscoveredServer]]] = None,
+        enable_local_hook: bool = True,
     ) -> None:
         self.settings = settings
         self.cred_store = cred_store or ClientCredentialStore()
@@ -202,6 +210,7 @@ class CrossFlowNetClient:
         self.on_status_changed = on_status_changed
         self.on_pairing_needed = on_pairing_needed
         self._discover_fn = discover_fn or discover_servers
+        self._enable_local_hook = bool(enable_local_hook)
 
         self._lock = threading.RLock()
         self._running = False
@@ -214,11 +223,39 @@ class CrossFlowNetClient:
         self._tcp_send_lock = threading.Lock()
         self._udp_sock: Optional[socket.socket] = None
         self._udp_port: int = MOUSE_UDP_PORT
+        self._server_udp_port: int = MOUSE_UDP_PORT
         self._session_tag: int = 0
         self._udp_mac_key: bytes = b""
+        self._c2s_udp_mac_key: bytes = b""
         self._connected_server_ip: str = ""
         self._last_mouse_seq: int = -1
+        self._c2s_mouse_seq: int = 0
         self._last_pong_ts: float = 0.0
+
+        # Bidirectional Client -> Server control state
+        self._server_edge: Optional[str] = None
+        self._controlling_server: bool = False
+        self._control_gen: int = 0
+        self._return_cooldown_until: float = 0.0
+        self._server_physical_anchor: Optional[tuple[int, int]] = None
+        self._peer_edge_detector = EdgeDetector(
+            monitors=[],
+            nodes=[],
+            edge_margin_px=settings.edge_trigger_margin_px,
+            enable_corner_deadzone=settings.enable_corner_deadzone,
+            corner_deadzone_px=settings.corner_deadzone_px,
+            edge_dwell_ms=settings.edge_dwell_ms,
+        )
+        self.input_hook = LowLevelInputHook(
+            on_local_mouse_move=self._on_local_mouse_move,
+            on_remote_mouse=self._on_client_remote_mouse,
+            on_remote_key=self._on_client_remote_key,
+            on_panic=self._on_client_panic,
+            mouse_sensitivity=settings.mouse_sensitivity,
+            panic_hotkey=settings.panic_hotkey,
+        )
+        self._dispatch_queue: queue.SimpleQueue[Optional[tuple[str, int, Any]]] = queue.SimpleQueue()
+        self._dispatch_thread: Optional[threading.Thread] = None
 
         self._target_ip: str = ""
         self._target_port: int = settings.control_port
@@ -273,6 +310,17 @@ class CrossFlowNetClient:
         self._running = True
         self.clipboard.start()
 
+        self._dispatch_thread = threading.Thread(
+            target=self._dispatch_loop, name="CrossFlow-ClientDispatch", daemon=True
+        )
+        self._dispatch_thread.start()
+
+        if self._enable_local_hook:
+            monitors = get_monitors()
+            primary = get_primary_monitor(monitors)
+            self.input_hook.set_anchor(primary.x + primary.width // 2, primary.y + primary.height // 2)
+            self.input_hook.start()
+
         self._udp_thread = threading.Thread(target=self._udp_mouse_loop, name="CrossFlow-ClientUDP", daemon=True)
         self._udp_thread.start()
 
@@ -281,6 +329,11 @@ class CrossFlowNetClient:
 
     def stop(self) -> None:
         self._running = False
+        self._release_controlling_server("클라이언트 종료", notify_server=True)
+        self.input_hook.stop()
+        self._dispatch_queue.put(None)
+        if self._dispatch_thread and self._dispatch_thread.is_alive():
+            self._dispatch_thread.join(timeout=1.5)
         self._wake_event.set()
         self.injector.leave_screen()
         self.clipboard.stop()
@@ -444,11 +497,13 @@ class CrossFlowNetClient:
                 return False
 
     def _close_tcp(self) -> None:
+        self._release_controlling_server("서버 연결 종료", notify_server=False)
         with self._lock:
             sock = self._tcp_sock
             self._tcp_sock = None
             self._tcp_cipher = None
             self._udp_mac_key = b""
+            self._c2s_udp_mac_key = b""
             self._connected_server_ip = ""
             self._connected = False
         if sock is not None:
@@ -456,6 +511,183 @@ class CrossFlowNetClient:
                 sock.close()
             except Exception:
                 pass
+
+    # ------------------------------------------------------------------
+    # Bidirectional Client -> Server Control (Local Hook + Edge Crossing)
+    # ------------------------------------------------------------------
+    def _rebuild_peer_edge_detector(self, server_edge: Optional[str]) -> None:
+        monitors = get_monitors()
+        vx, vy, vw, vh = compute_virtual_bounds(monitors)
+        primary = get_primary_monitor(monitors)
+        self.input_hook.set_anchor(primary.x + primary.width // 2, primary.y + primary.height // 2)
+
+        nodes = [
+            TopologyNode(
+                node_id=SERVER_NODE_ID,
+                label=self.settings.device_name,
+                node_type="server",
+                x=float(vx),
+                y=float(vy),
+                width=float(vw),
+                height=float(vh),
+                physical_width=int(vw),
+                physical_height=int(vh),
+                dpi_scale=primary.dpi_scale,
+                enabled=True,
+            )
+        ]
+        if server_edge in ("left", "right", "top", "bottom"):
+            if server_edge == "left":
+                px, py = float(vx - vw), float(vy)
+            elif server_edge == "right":
+                px, py = float(vx + vw), float(vy)
+            elif server_edge == "top":
+                px, py = float(vx), float(vy - vh)
+            else:  # bottom
+                px, py = float(vx), float(vy + vh)
+            nodes.append(
+                TopologyNode(
+                    node_id="server_peer",
+                    label="MainPC",
+                    node_type="windows",
+                    x=px,
+                    y=py,
+                    width=float(vw),
+                    height=float(vh),
+                    physical_width=int(vw),
+                    physical_height=int(vh),
+                    dpi_scale=1.0,
+                    enabled=True,
+                )
+            )
+        with self._lock:
+            self._server_edge = server_edge
+            self._peer_edge_detector.update_layout(monitors=monitors, nodes=nodes)
+
+    def _on_local_mouse_move(self, x: int, y: int) -> None:
+        now = time.monotonic()
+
+        # If Server is currently controlling this Client and the user physically moves
+        # this Client's mouse/touchpad (>= 12px), reclaim local control smoothly!
+        if self.injector.is_active:
+            anchor = self._server_physical_anchor
+            if anchor is None:
+                self._server_physical_anchor = (x, y)
+                return
+            if abs(x - anchor[0]) >= 12 or abs(y - anchor[1]) >= 12:
+                self._server_physical_anchor = None
+                self.injector.leave_screen()
+                self._return_cooldown_until = now + 0.18
+                # Tell Server to exit REMOTE mode
+                self._dispatch_queue.put(("reclaim_local", self._control_gen, (self._server_edge or "left", 0.5)))
+                self._set_status("connected", "보안 연결됨 (서브 PC 로컬 조작)")
+            return
+
+        if not self._connected or self._controlling_server or not self._server_edge:
+            return
+        if now < self._return_cooldown_until:
+            return
+
+        tr = self._peer_edge_detector.check_cursor(x, y, connected_ids={"server_peer"}, now=now)
+        if tr is None:
+            return
+
+        with self._lock:
+            self._control_gen += 1
+            gen = self._control_gen
+            self._controlling_server = True
+        self.input_hook.enter_remote_mode()
+        self._dispatch_queue.put(("enter", gen, (tr.target_entry_edge, tr.norm_pos)))
+        self._set_status("controlling", "서브 PC에서 메인 PC 제어 중")
+
+    def _on_client_remote_mouse(self, ev_type: MouseEventType, btn: MouseButton, dx: int, dy: int) -> None:
+        self._dispatch_queue.put(("mouse", self._control_gen, (ev_type, btn, dx, dy)))
+
+    def _on_client_remote_key(self, vk: int, scan: int, is_down: bool, is_ext: bool) -> None:
+        self._dispatch_queue.put(("key", self._control_gen, (vk, scan, is_down, is_ext)))
+
+    def _on_client_panic(self, reason: str) -> None:
+        logger.warning("Client PANIC SWITCH activated: %s", reason)
+        self._release_controlling_server(reason, notify_server=True)
+
+    def _release_controlling_server(
+        self,
+        reason: str = "로컬 복귀",
+        notify_server: bool = True,
+        restore_pos: Optional[tuple[int, int]] = None,
+    ) -> None:
+        with self._lock:
+            was_controlling = self._controlling_server
+            self._controlling_server = False
+            self._control_gen += 1
+        self._return_cooldown_until = time.monotonic() + 0.2
+        self.input_hook.exit_remote_mode(restore_pos=restore_pos)
+        if was_controlling:
+            if notify_server and self._connected:
+                self._send_tcp(MessageType.RELEASE_ALL_KEYS, {})
+                self._send_tcp(MessageType.PANIC_RELEASE, {"reason": reason})
+            if self._connected:
+                self._set_status("connected", f"보안 연결됨 ({reason})")
+
+    def _dispatch_loop(self) -> None:
+        """FIFO off-hook dispatch thread for Client -> Server bidirectional control."""
+        while self._running:
+            item = self._dispatch_queue.get()
+            if item is None:
+                break
+            kind, gen, args = item
+            if kind == "reclaim_local":
+                edge, norm_pos = args
+                self._send_tcp(MessageType.LEAVE_SCREEN, {"edge": edge, "norm_pos": round(float(norm_pos), 4)})
+                continue
+            if gen != self._control_gen:
+                continue
+            try:
+                if kind == "enter":
+                    entry_edge, norm_pos = args
+                    ok = self._send_tcp(
+                        MessageType.ENTER_SCREEN,
+                        {"edge": entry_edge, "norm_pos": round(float(norm_pos), 4)},
+                    )
+                    if gen != self._control_gen:
+                        self._send_tcp(MessageType.RELEASE_ALL_KEYS, {})
+                        self._send_tcp(MessageType.PANIC_RELEASE, {"reason": "cancelled_enter"})
+                    elif not ok:
+                        self._release_controlling_server("메인 PC 전환 실패", notify_server=False)
+                elif kind == "mouse":
+                    ev_type, btn, dx, dy = args
+                    if ev_type in (MouseEventType.BUTTON_DOWN, MouseEventType.BUTTON_UP):
+                        self._send_tcp(
+                            MessageType.MOUSE_BUTTON,
+                            {"button": int(btn), "is_down": ev_type == MouseEventType.BUTTON_DOWN},
+                        )
+                    else:
+                        sock = self._udp_sock
+                        mac_key = self._c2s_udp_mac_key
+                        srv_ip = self._connected_server_ip
+                        srv_port = self._server_udp_port
+                        if sock is not None and mac_key and srv_ip and srv_port:
+                            self._c2s_mouse_seq = (self._c2s_mouse_seq + 1) & 0xFFFFFFFF
+                            pkt = pack_authenticated_mouse_packet(
+                                ev_type, btn, dx, dy, self._c2s_mouse_seq, self._session_tag, mac_key
+                            )
+                            try:
+                                sock.sendto(pkt, (srv_ip, srv_port))
+                            except OSError:
+                                pass
+                elif kind == "key":
+                    vk, scan, is_down, is_ext = args
+                    self._send_tcp(
+                        MessageType.KEY_EVENT,
+                        {
+                            "vk_code": int(vk),
+                            "scan_code": int(scan),
+                            "is_down": bool(is_down),
+                            "is_extended": bool(is_ext),
+                        },
+                    )
+            except Exception as exc:
+                logger.debug("Client dispatch error (%s): %s", kind, exc)
 
     def _on_local_clipboard_change(self, text: str) -> None:
         if self._connected and self.settings.clipboard_sync_enabled:
@@ -664,10 +896,13 @@ class CrossFlowNetClient:
                 self._tcp_sock = sock
                 self._tcp_cipher = cipher
                 self._udp_mac_key = keys.udp_mac_key
+                self._c2s_udp_mac_key = keys.c2s_udp_mac_key
+                self._server_udp_port = int(ap.get("server_udp_port", self.settings.mouse_port))
                 self._connected_server_ip = peer_ip
                 self._connected = True
                 self._session_tag = int(ap.get("session_tag", 0))
                 self._last_mouse_seq = -1
+                self._c2s_mouse_seq = 0
                 self._last_pong_ts = time.monotonic()
 
             self._set_status("connected", f"보안 연결됨: {server_name} ({server_ip})")
@@ -716,14 +951,39 @@ class CrossFlowNetClient:
 
         if mtype == MessageType.HEARTBEAT_ACK:
             return
+        elif mtype == MessageType.PEER_EDGE_INFO:
+            edge = payload.get("edge")
+            if payload.get("server_udp_port"):
+                self._server_udp_port = int(payload["server_udp_port"])
+            self._peer_edge_detector.update_options(
+                enable_corner_deadzone=bool(payload.get("enable_corner_deadzone", self.settings.enable_corner_deadzone)),
+                corner_deadzone_px=int(payload.get("corner_deadzone_px", self.settings.corner_deadzone_px)),
+                edge_dwell_ms=int(payload.get("edge_dwell_ms", self.settings.edge_dwell_ms)),
+            )
+            if "mouse_sensitivity" in payload:
+                self.input_hook.set_mouse_sensitivity(float(payload["mouse_sensitivity"]))
+            if "panic_hotkey" in payload:
+                self.input_hook.set_panic_hotkey(str(payload["panic_hotkey"]))
+            self._rebuild_peer_edge_detector(str(edge) if edge else None)
+            logger.info("Bidirectional peer edge synced from server: edge=%s, udp_port=%d", edge, self._server_udp_port)
         elif mtype == MessageType.ENTER_SCREEN:
+            if self._controlling_server:
+                self._release_controlling_server("메인 PC 우선 전환", notify_server=False)
             edge = str(payload.get("edge", "left"))
             norm_pos = float(payload.get("norm_pos", 0.5))
-            # Do NOT reset _last_mouse_seq on ENTER_SCREEN; server seq increases monotonically
-            # across the entire session, preventing replay of earlier UDP packets (Issue #1-J).
+            self._server_physical_anchor = None
             self.injector.enter_screen(edge, norm_pos)
             self._set_status("controlling", "메인 PC에서 제어 중")
+        elif mtype == MessageType.LEAVE_SCREEN:
+            if self._controlling_server:
+                return_edge = str(payload.get("edge", "right"))
+                norm_pos = float(payload.get("norm_pos", 0.5))
+                rx, ry = self._peer_edge_detector.map_return_point("server_peer", return_edge, norm_pos, inset_px=10)
+                self._release_controlling_server("메인 PC에서 복귀", notify_server=False, restore_pos=(rx, ry))
         elif mtype == MessageType.PANIC_RELEASE:
+            if self._controlling_server:
+                self._release_controlling_server(str(payload.get("reason", "서버 제어 해제")), notify_server=False)
+            self._server_physical_anchor = None
             self.injector.leave_screen()
             self._set_status("connected", "보안 연결됨 (대기)")
         elif mtype == MessageType.RELEASE_ALL_KEYS:

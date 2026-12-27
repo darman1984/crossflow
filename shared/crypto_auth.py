@@ -280,6 +280,7 @@ class SessionKeys:
     s2c_tcp_key: bytes  # 32B AES-256-GCM key (server -> client)
     c2s_tcp_key: bytes  # 32B AES-256-GCM key (client -> server)
     udp_mac_key: bytes  # 32B HMAC-SHA256 key (server -> client UDP mouse packets)
+    c2s_udp_mac_key: bytes  # 32B HMAC-SHA256 key (client -> server UDP mouse packets)
 
 
 def derive_session_keys(
@@ -289,12 +290,12 @@ def derive_session_keys(
     client_nonce: str,
     device_id: str,
 ) -> SessionKeys:
-    """Derive forward-secret directional AES-256-GCM keys and UDP MAC key via HKDF-SHA256."""
+    """Derive forward-secret directional AES-256-GCM keys and bidirectional UDP MAC keys via HKDF-SHA256."""
     salt = f"{server_nonce}:{client_nonce}:{device_id}".encode("utf-8")
     ikm = shared_secret + psk.encode("utf-8")
     material = HKDF(
         algorithm=hashes.SHA256(),
-        length=96,
+        length=128,
         salt=salt,
         info=b"crossflow-v2-session-keys",
     ).derive(ikm)
@@ -302,6 +303,7 @@ def derive_session_keys(
         s2c_tcp_key=material[0:32],
         c2s_tcp_key=material[32:64],
         udp_mac_key=material[64:96],
+        c2s_udp_mac_key=material[96:128],
     )
 
 

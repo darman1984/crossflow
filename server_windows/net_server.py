@@ -38,19 +38,23 @@ from shared.crypto_auth import (
 )
 from shared.device_store import DeviceRecord, DeviceStore, TopologyStore
 from shared.protocol import (
+    AUTHENTICATED_MOUSE_PACKET_SIZE,
     MessageType,
     MouseButton,
     MouseEventType,
+    MousePacket,
     ProtocolError,
     TcpMessageReader,
     decode_discovery_packet,
     disable_udp_connreset,
     encode_discovery_packet,
     encode_tcp_message,
+    is_seq_newer,
     pack_authenticated_mouse_packet,
     pack_mouse_packet,
     send_tcp_message,
     set_exclusive_addr,
+    unpack_authenticated_mouse_packet,
 )
 from server_windows.clipboard_sync import sanitize_clipboard_text
 
@@ -86,6 +90,8 @@ class ClientSession:
     session_tag: int
     cipher: Optional[SessionCipher] = None
     udp_mac_key: bytes = b""
+    c2s_udp_mac_key: bytes = b""
+    last_c2s_mouse_seq: int = -1
     last_heartbeat: float = field(default_factory=time.monotonic)
     send_lock: threading.Lock = field(default_factory=threading.Lock)
     mouse_seq: int = 0
@@ -128,6 +134,12 @@ class CrossFlowNetServer:
         on_remote_leave: Optional[Callable[[str, str, float], None]] = None,
         on_remote_clipboard: Optional[Callable[[str, str], None]] = None,
         on_active_client_lost: Optional[Callable[[str, str], None]] = None,
+        on_peer_enter_server: Optional[Callable[[str, str, float], None]] = None,
+        on_peer_mouse_packet: Optional[Callable[[str, MousePacket], None]] = None,
+        on_peer_mouse_button: Optional[Callable[[str, MouseButton, bool], None]] = None,
+        on_peer_key_event: Optional[Callable[[str, int, int, bool, bool], None]] = None,
+        on_peer_release_inputs: Optional[Callable[[str], None]] = None,
+        on_peer_release_server: Optional[Callable[[str, str], None]] = None,
     ) -> None:
         self.settings = settings
         self.device_store = device_store
@@ -138,16 +150,24 @@ class CrossFlowNetServer:
         self.on_remote_leave = on_remote_leave
         self.on_remote_clipboard = on_remote_clipboard
         self.on_active_client_lost = on_active_client_lost
+        self.on_peer_enter_server = on_peer_enter_server
+        self.on_peer_mouse_packet = on_peer_mouse_packet
+        self.on_peer_mouse_button = on_peer_mouse_button
+        self.on_peer_key_event = on_peer_key_event
+        self.on_peer_release_inputs = on_peer_release_inputs
+        self.on_peer_release_server = on_peer_release_server
 
         self._running = False
         self._lock = threading.RLock()
         self._sessions: dict[str, ClientSession] = {}
         self._virtual_targets: dict[str, VirtualTargetBridge] = {}
         self._active_target_id: Optional[str] = None
+        self._remote_controller_id: Optional[str] = None
 
         self._tcp_sock: Optional[socket.socket] = None
         self._udp_disc_sock: Optional[socket.socket] = None
         self._udp_mouse_sock: Optional[socket.socket] = None
+        self._udp_mouse_port: int = settings.mouse_port or MOUSE_UDP_PORT
         self._threads: list[threading.Thread] = []
         self._clipboard_seq = 0
 
@@ -156,14 +176,30 @@ class CrossFlowNetServer:
         with self._lock:
             return self._active_target_id
 
+    @property
+    def remote_controller_id(self) -> Optional[str]:
+        with self._lock:
+            return self._remote_controller_id
+
     def set_active_target(self, device_id: Optional[str]) -> None:
         with self._lock:
             self._active_target_id = device_id
+
+    def set_remote_controller(self, device_id: Optional[str]) -> None:
+        with self._lock:
+            self._remote_controller_id = device_id
 
     def clear_active_target_if(self, device_id: str) -> bool:
         with self._lock:
             if self._active_target_id == device_id:
                 self._active_target_id = None
+                return True
+            return False
+
+    def clear_remote_controller_if(self, device_id: str) -> bool:
+        with self._lock:
+            if self._remote_controller_id == device_id:
+                self._remote_controller_id = None
                 return True
             return False
 
@@ -208,22 +244,26 @@ class CrossFlowNetServer:
             self._udp_mouse_sock.bind(("0.0.0.0", self.settings.mouse_port or MOUSE_UDP_PORT))
         except OSError as exc:
             logger.warning(
-                "Could not bind UDP mouse port %d (%s); using ephemeral sender port",
+                "Could not bind UDP mouse port %d (%s); using ephemeral port",
                 self.settings.mouse_port,
                 exc,
             )
+            self._udp_mouse_sock.bind(("0.0.0.0", 0))
+        self._udp_mouse_sock.settimeout(0.5)
+        self._udp_mouse_port = int(self._udp_mouse_sock.getsockname()[1])
 
         t_disc = threading.Thread(target=self._discovery_loop, name="CrossFlow-Discovery", daemon=True)
         t_tcp = threading.Thread(target=self._tcp_accept_loop, name="CrossFlow-TCPAccept", daemon=True)
+        t_udp_rx = threading.Thread(target=self._udp_mouse_recv_loop, name="CrossFlow-ServerUDPRx", daemon=True)
         t_wd = threading.Thread(target=self._watchdog_loop, name="CrossFlow-Watchdog", daemon=True)
-        self._threads = [t_disc, t_tcp, t_wd]
+        self._threads = [t_disc, t_tcp, t_udp_rx, t_wd]
         for t in self._threads:
             t.start()
         logger.info(
             "CrossFlowNetServer started (disc=%d, tcp=%d, udp_mouse=%d)",
             self.settings.discovery_port,
             self.settings.control_port,
-            self.settings.mouse_port,
+            self._udp_mouse_port,
         )
 
     def stop(self) -> None:
@@ -242,6 +282,7 @@ class CrossFlowNetServer:
             sessions = list(self._sessions.values())
             self._sessions.clear()
             self._active_target_id = None
+            self._remote_controller_id = None
         for sess in sessions:
             try:
                 sess.send_tcp(MessageType.RELEASE_ALL_KEYS, {})
@@ -262,15 +303,20 @@ class CrossFlowNetServer:
         with self._lock:
             sess = self._sessions.get(device_id)
             is_active = self._active_target_id == device_id
+            is_controller = self._remote_controller_id == device_id
 
         if is_active and self.on_active_client_lost:
             self.on_active_client_lost(device_id, reason)
+        if is_controller and self.on_peer_release_server:
+            self.on_peer_release_server(device_id, reason)
 
         with self._lock:
             if self._sessions.get(device_id) is sess:
                 self._sessions.pop(device_id, None)
             if self._active_target_id == device_id:
                 self._active_target_id = None
+            if self._remote_controller_id == device_id:
+                self._remote_controller_id = None
 
         if sess is not None:
             try:
@@ -404,6 +450,98 @@ class CrossFlowNetServer:
                     vbridge.send_clipboard(sanitized)
                 except Exception:
                     pass
+
+    def send_peer_edge_info(self, device_id: str, client_edge: Optional[str]) -> bool:
+        """Inform a connected Windows client which outer edge touches the Server (bidirectional control)."""
+        with self._lock:
+            sess = self._sessions.get(device_id)
+        if sess is None or sess.closed:
+            return False
+        return sess.send_tcp(
+            MessageType.PEER_EDGE_INFO,
+            {
+                "edge": client_edge,
+                "server_udp_port": self._udp_mouse_port,
+                "edge_dwell_ms": int(self.settings.edge_dwell_ms),
+                "enable_corner_deadzone": bool(self.settings.enable_corner_deadzone),
+                "corner_deadzone_px": int(self.settings.corner_deadzone_px),
+                "mouse_sensitivity": float(self.settings.mouse_sensitivity),
+                "panic_hotkey": str(self.settings.panic_hotkey),
+            },
+        )
+
+    def send_leave_screen_to_controller(self, device_id: str, return_edge: str, norm_pos: float) -> bool:
+        """Tell a peer client controlling this Server that the cursor returned across the boundary."""
+        with self._lock:
+            sess = self._sessions.get(device_id)
+            if self._remote_controller_id == device_id:
+                self._remote_controller_id = None
+        if sess is None or sess.closed:
+            return False
+        return sess.send_tcp(
+            MessageType.LEAVE_SCREEN,
+            {"edge": return_edge, "norm_pos": round(float(norm_pos), 4)},
+        )
+
+    def send_panic_release_to_peer(self, device_id: str, reason: str = "server_reclaimed") -> bool:
+        with self._lock:
+            sess = self._sessions.get(device_id)
+            if self._remote_controller_id == device_id:
+                self._remote_controller_id = None
+        if sess is None or sess.closed:
+            return False
+        return sess.send_tcp(MessageType.PANIC_RELEASE, {"reason": reason})
+
+    def _udp_mouse_recv_loop(self) -> None:
+        """Receive authenticated 19B UDP mouse packets from a peer client controlling this Server."""
+        consecutive_errors = 0
+        while self._running:
+            sock = self._udp_mouse_sock
+            if sock is None:
+                time.sleep(0.1)
+                continue
+            try:
+                data, addr = sock.recvfrom(2048)
+                consecutive_errors = 0
+            except socket.timeout:
+                continue
+            except OSError as exc:
+                if not self._running or sock.fileno() == -1 or exc.errno in _CLOSED_SOCKET_ERRNOS:
+                    break
+                consecutive_errors += 1
+                logger.warning("Server UDP mouse recvfrom transient error: %s", exc)
+                if consecutive_errors >= 3:
+                    time.sleep(0.05)
+                continue
+
+            if len(data) != AUTHENTICATED_MOUSE_PACKET_SIZE:
+                continue
+
+            with self._lock:
+                controller_id = self._remote_controller_id
+                sess = self._sessions.get(controller_id) if controller_id else None
+            if sess is None or sess.closed or not sess.c2s_udp_mac_key:
+                continue
+            if addr[0] != sess.ip:
+                continue
+
+            try:
+                pkt = unpack_authenticated_mouse_packet(data, sess.c2s_udp_mac_key)
+            except Exception:
+                continue
+
+            if sess.session_tag and pkt.session_tag != sess.session_tag:
+                continue
+            if not is_seq_newer(pkt.seq, sess.last_c2s_mouse_seq):
+                continue
+            sess.last_c2s_mouse_seq = pkt.seq
+
+            cb = self.on_peer_mouse_packet
+            if cb and controller_id:
+                try:
+                    cb(controller_id, pkt)
+                except Exception as exc:
+                    logger.debug("on_peer_mouse_packet error: %s", exc)
 
     # ------------------------------------------------------------------
     # Internal server loops
@@ -574,8 +712,11 @@ class CrossFlowNetServer:
             with self._lock:
                 old = self._sessions.get(session.device_id)
                 replacing_active = old is not None and self._active_target_id == session.device_id
+                replacing_controller = old is not None and self._remote_controller_id == session.device_id
             if replacing_active and self.on_active_client_lost:
                 self.on_active_client_lost(session.device_id, "동일 기기 재접속으로 로컬 복귀")
+            if replacing_controller and self.on_peer_release_server:
+                self.on_peer_release_server(session.device_id, "동일 기기 재접속으로 피어 제어 해제")
 
             with self._lock:
                 old = self._sessions.get(session.device_id)
@@ -612,16 +753,22 @@ class CrossFlowNetServer:
             if session is not None:
                 session.closed = True
                 is_active = False
+                is_controller = False
                 with self._lock:
                     if self._sessions.get(session.device_id) is session:
                         is_active = self._active_target_id == session.device_id
+                        is_controller = self._remote_controller_id == session.device_id
                 if is_active and self.on_active_client_lost:
                     self.on_active_client_lost(session.device_id, "클라이언트 연결 종료")
+                if is_controller and self.on_peer_release_server:
+                    self.on_peer_release_server(session.device_id, "제어 클라이언트 연결 종료")
                 with self._lock:
                     if self._sessions.get(session.device_id) is session:
                         del self._sessions[session.device_id]
                     if self._active_target_id == session.device_id:
                         self._active_target_id = None
+                    if self._remote_controller_id == session.device_id:
+                        self._remote_controller_id = None
                 self._notify_clients_changed()
             try:
                 conn.close()
@@ -830,6 +977,7 @@ class CrossFlowNetServer:
                 "server_hmac": server_hmac,
                 "session_tag": tag,
                 "udp_port": udp_port,
+                "server_udp_port": self._udp_mouse_port,
             },
         )
         cipher = SessionCipher(send_key=keys.s2c_tcp_key, recv_key=keys.c2s_tcp_key, is_server=True)
@@ -843,6 +991,7 @@ class CrossFlowNetServer:
             session_tag=tag,
             cipher=cipher,
             udp_mac_key=keys.udp_mac_key,
+            c2s_udp_mac_key=keys.c2s_udp_mac_key,
         )
 
     def _dispatch_client_message(self, session: ClientSession, msg: dict[str, Any]) -> None:
@@ -860,6 +1009,34 @@ class CrossFlowNetServer:
             norm_pos = float(payload.get("norm_pos", 0.5))
             if self.on_remote_leave:
                 self.on_remote_leave(session.device_id, edge, norm_pos)
+        elif mtype == MessageType.ENTER_SCREEN:
+            edge = str(payload.get("edge", "right"))
+            norm_pos = float(payload.get("norm_pos", 0.5))
+            if self.on_peer_enter_server:
+                self.on_peer_enter_server(session.device_id, edge, norm_pos)
+        elif mtype == MessageType.KEY_EVENT:
+            if self.on_peer_key_event:
+                self.on_peer_key_event(
+                    session.device_id,
+                    int(payload.get("vk_code", 0)),
+                    int(payload.get("scan_code", 0)),
+                    bool(payload.get("is_down", False)),
+                    bool(payload.get("is_extended", False)),
+                )
+        elif mtype == MessageType.MOUSE_BUTTON:
+            if self.on_peer_mouse_button:
+                try:
+                    btn = MouseButton(int(payload.get("button", 0)))
+                except ValueError:
+                    return
+                self.on_peer_mouse_button(session.device_id, btn, bool(payload.get("is_down", False)))
+        elif mtype == MessageType.RELEASE_ALL_KEYS:
+            if self.on_peer_release_inputs:
+                self.on_peer_release_inputs(session.device_id)
+        elif mtype == MessageType.PANIC_RELEASE:
+            reason = str(payload.get("reason", "피어 제어 해제"))
+            if self.on_peer_release_server:
+                self.on_peer_release_server(session.device_id, reason)
         elif mtype == MessageType.CLIPBOARD_TEXT:
             text = payload.get("text")
             if isinstance(text, str) and self.on_remote_clipboard:
@@ -882,6 +1059,7 @@ class CrossFlowNetServer:
         timeout = max(0.5, float(self.settings.heartbeat_timeout_sec or HEARTBEAT_TIMEOUT_SEC))
         now = time.monotonic()
         timed_out_active: Optional[str] = None
+        timed_out_controller: Optional[str] = None
         lost_virtual_active: Optional[str] = None
         stale_ids: list[str] = []
 
@@ -892,16 +1070,23 @@ class CrossFlowNetServer:
                     if did == self._active_target_id and not sess.timeout_notified:
                         sess.timeout_notified = True
                         timed_out_active = did
+                    if did == self._remote_controller_id:
+                        timed_out_controller = did
                     if elapsed > timeout * 2.5:
                         stale_ids.append(did)
 
             active_id = self._active_target_id
             active_vbridge = self._virtual_targets.get(active_id) if active_id else None
 
-        # Check active virtual target OUTSIDE self._lock to prevent lock inversion (Issue #1-D)
         if active_id and active_vbridge is not None:
             if not active_vbridge.is_connected:
                 lost_virtual_active = active_id
+
+        if timed_out_controller:
+            if self.on_peer_release_server:
+                self.on_peer_release_server(timed_out_controller, f"피어 하트비트 응답 초과 ({timeout:.1f}초)")
+            else:
+                self.clear_remote_controller_if(timed_out_controller)
 
         if timed_out_active:
             logger.warning("Active client %s heartbeat timeout (>%.1fs) -> Panic Switch!", timed_out_active, timeout)

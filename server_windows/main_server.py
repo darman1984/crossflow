@@ -16,8 +16,9 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from client_android.adb_uhid_bridge import AdbUhidBridge
+from client_windows.input_injector import WindowsInputInjector
 from server_windows.clipboard_sync import ClipboardSyncManager
-from server_windows.edge_detector import EdgeDetector
+from server_windows.edge_detector import OPPOSITE_EDGE, EdgeDetector
 from server_windows.input_hook import LowLevelInputHook, SingleInstanceGuard
 from server_windows.monitor_info import (
     compute_virtual_bounds,
@@ -29,7 +30,7 @@ from server_windows.net_server import CrossFlowNetServer
 from shared.config import APP_NAME, AppSettings, load_settings, save_settings
 from shared.crypto_auth import PairingManager
 from shared.device_store import DeviceRecord, DeviceStore, MonitorRect, TopologyStore
-from shared.protocol import MouseButton, MouseEventType
+from shared.protocol import MouseButton, MouseEventType, MousePacket
 
 logging.basicConfig(
     level=logging.INFO,
@@ -118,7 +119,17 @@ class CrossFlowServerController:
             on_remote_leave=self._on_remote_leave,
             on_remote_clipboard=self._on_remote_clipboard,
             on_active_client_lost=self._on_active_client_lost,
+            on_peer_enter_server=self._on_peer_enter_server,
+            on_peer_mouse_packet=self._on_peer_mouse_packet,
+            on_peer_mouse_button=self._on_peer_mouse_button,
+            on_peer_key_event=self._on_peer_key_event,
+            on_peer_release_inputs=self._on_peer_release_inputs,
+            on_peer_release_server=self._on_peer_release_server,
         )
+
+        # Enables peer clients (Sub PC) to inject mouse/keyboard onto this Main PC (Bidirectional KVM)
+        self.input_injector = WindowsInputInjector()
+        self._peer_physical_anchor: Optional[tuple[int, int]] = None
 
         self.input_hook = LowLevelInputHook(
             on_local_mouse_move=self._on_local_mouse_move,
@@ -168,6 +179,13 @@ class CrossFlowServerController:
                 monitors=self._monitors,
                 nodes=self.topology_store.list_nodes(),
             )
+        self.sync_peer_edges()
+
+    def sync_peer_edges(self) -> None:
+        """Push each connected Windows client's adjacent server edge & settings for bidirectional control."""
+        for did in self.net_server.get_connected_device_ids():
+            edge = self.edge_detector.get_client_edge_to_server(did)
+            self.net_server.send_peer_edge_info(did, edge)
 
     def apply_settings(self, settings: AppSettings) -> None:
         new_ports = (
@@ -191,6 +209,8 @@ class CrossFlowServerController:
             self._applied_ports = new_ports
             logger.info("Network ports changed -> restarting NetServer (#16, Issue #1-A)")
             self.net_server.restart()
+        else:
+            self.sync_peer_edges()
 
     def start(self) -> None:
         self._dispatch_running = True
@@ -291,6 +311,23 @@ class CrossFlowServerController:
     # ------------------------------------------------------------------
     def _on_local_mouse_move(self, x: int, y: int) -> None:
         now = time.monotonic()
+
+        # If a peer client is currently controlling this Main PC and the user physically
+        # moves Main PC's own mouse (>= 12px), smoothly reclaim local control!
+        controller_id = self.net_server.remote_controller_id
+        if controller_id:
+            anchor = self._peer_physical_anchor
+            if anchor is None:
+                self._peer_physical_anchor = (x, y)
+                return
+            if abs(x - anchor[0]) >= 12 or abs(y - anchor[1]) >= 12:
+                self._peer_physical_anchor = None
+                self.input_injector.leave_screen()
+                self.net_server.send_panic_release_to_peer(controller_id, "메인 PC 물리 마우스 조작")
+                self._return_cooldown_until = now + 0.18
+                self.signals.mode_changed.emit("local", "로컬 메인 PC 제어 중")
+            return
+
         if now < self._return_cooldown_until:
             return
 
@@ -370,6 +407,57 @@ class CrossFlowServerController:
     def _on_clients_changed(self) -> None:
         self.reload_topology()
         self.signals.clients_changed.emit()
+
+    # ------------------------------------------------------------------
+    # Bidirectional Peer -> Server Control Handlers
+    # ------------------------------------------------------------------
+    def _on_peer_enter_server(self, device_id: str, entry_edge: str, norm_pos: float) -> None:
+        # Server is authoritative on simultaneous crossing conflict
+        if self.input_hook.is_remote_mode:
+            self.net_server.send_panic_release_to_peer(device_id, "메인 PC가 이미 원격 제어 중")
+            return
+        self.net_server.set_remote_controller(device_id)
+        self._peer_physical_anchor = None
+        # Compute exact pixel on Server monitor matching the topology boundary
+        client_return_edge = OPPOSITE_EDGE.get(entry_edge, "left")
+        rx, ry = self.edge_detector.map_return_point(device_id, client_return_edge, norm_pos, inset_px=10)
+        self.input_injector.enter_screen(entry_edge, norm_pos)
+        self.input_injector._set_cursor_pos(rx, ry)
+        rec = self.device_store.get(device_id)
+        label = rec.name if rec else device_id
+        self.signals.mode_changed.emit("remote", f"피어에서 제어 중: {label}")
+
+    def _on_peer_mouse_packet(self, device_id: str, pkt: MousePacket) -> None:
+        if self.net_server.remote_controller_id != device_id:
+            return
+        returned = self.input_injector.inject_mouse(pkt)
+        if returned is not None:
+            return_edge, norm_pos = returned
+            self._peer_physical_anchor = None
+            self._return_cooldown_until = time.monotonic() + 0.18
+            self.net_server.send_leave_screen_to_controller(device_id, return_edge, norm_pos)
+            self.signals.mode_changed.emit("local", "로컬 메인 PC 제어 중")
+
+    def _on_peer_mouse_button(self, device_id: str, button: MouseButton, is_down: bool) -> None:
+        if self.net_server.remote_controller_id != device_id:
+            return
+        self.input_injector.inject_mouse_button(button, is_down)
+
+    def _on_peer_key_event(self, device_id: str, vk: int, scan: int, is_down: bool, is_ext: bool) -> None:
+        if self.net_server.remote_controller_id != device_id:
+            return
+        self.input_injector.inject_key(vk, scan, is_down, is_ext)
+
+    def _on_peer_release_inputs(self, device_id: str) -> None:
+        if self.net_server.remote_controller_id != device_id:
+            return
+        self.input_injector.release_all_inputs()
+
+    def _on_peer_release_server(self, device_id: str, _reason: str) -> None:
+        if self.net_server.clear_remote_controller_if(device_id):
+            self._peer_physical_anchor = None
+            self.input_injector.leave_screen()
+            self.signals.mode_changed.emit("local", "로컬 메인 PC 제어 중")
 
     def _on_local_clipboard_change(self, text: str) -> None:
         if self.settings.clipboard_sync_enabled:

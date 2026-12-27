@@ -317,3 +317,39 @@ class EdgeDetector:
             rx = min(max(rx, mon.x + inset_px), mon.x + mon.width - 1 - inset_px)
             ry = min(max(ry, mon.y + inset_px), mon.y + mon.height - 1 - inset_px)
         return rx, ry
+
+    def get_client_edge_to_server(self, target_node_id: str) -> Optional[str]:
+        """Return which outer edge of `target_node_id` touches the Server node (for bidirectional control).
+
+        For example, if the client sits to the RIGHT of the server, the client's 'left' edge
+        touches the server, so this returns 'left'.
+        """
+        node = self._nodes.get(target_node_id)
+        if node is None or not node.enabled or target_node_id == SERVER_NODE_ID:
+            return None
+        srv = self._get_server_node()
+        tol = self.adjacency_tolerance_px
+
+        candidates: list[tuple[float, str]] = []
+        v_overlap = min(node.bottom, srv.bottom) - max(node.top, srv.top)
+        if v_overlap > -tol * 0.25:
+            gap_right = abs(node.left - srv.right)
+            if gap_right <= tol:
+                candidates.append((gap_right, "left"))
+            gap_left = abs(node.right - srv.left)
+            if gap_left <= tol:
+                candidates.append((gap_left, "right"))
+
+        h_overlap = min(node.right, srv.right) - max(node.left, srv.left)
+        if h_overlap > -tol * 0.25:
+            gap_top = abs(node.bottom - srv.top)
+            if gap_top <= tol:
+                candidates.append((gap_top, "bottom"))
+            gap_bottom = abs(node.top - srv.bottom)
+            if gap_bottom <= tol:
+                candidates.append((gap_bottom, "top"))
+
+        if not candidates:
+            return None
+        candidates.sort(key=lambda x: x[0])
+        return candidates[0][1]

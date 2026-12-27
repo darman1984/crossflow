@@ -83,6 +83,7 @@ class MessageType(StrEnum):
     HEARTBEAT = "heartbeat"
     HEARTBEAT_ACK = "heartbeat_ack"
     SCREEN_INFO = "screen_info"
+    PEER_EDGE_INFO = "peer_edge_info"
 
 
 class ProtocolError(ValueError):
