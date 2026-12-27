@@ -68,8 +68,9 @@ class MessageType(StrEnum):
     LEAVE_SCREEN = "leave_screen"
     PANIC_RELEASE = "panic_release"
 
-    # Keyboard Control
+    # Keyboard & Reliable Button Control
     KEY_EVENT = "key_event"
+    MOUSE_BUTTON = "mouse_button"
     RELEASE_ALL_KEYS = "release_all_keys"
 
     # Clipboard
@@ -211,6 +212,45 @@ def recv_tcp_message(sock: socket.socket) -> Optional[dict[str, Any]]:
     return decode_tcp_payload(body)
 
 
+class TcpMessageReader:
+    """Stateful per-connection framed TCP reader resilient to socket timeouts and partial reads."""
+
+    def __init__(self, sock: socket.socket, chunk_size: int = 4096) -> None:
+        self._sock = sock
+        self._chunk_size = max(512, int(chunk_size))
+        self._buf = bytearray()
+
+    def _try_pop_message(self) -> Optional[dict[str, Any]]:
+        if len(self._buf) < TCP_HEADER_SIZE:
+            return None
+        (length,) = struct.unpack_from(TCP_HEADER_FORMAT, self._buf, 0)
+        if length == 0 or length > MAX_TCP_MESSAGE_BYTES:
+            raise ProtocolError(f"Invalid TCP frame length: {length}")
+        total = TCP_HEADER_SIZE + length
+        if len(self._buf) < total:
+            return None
+        body = bytes(self._buf[TCP_HEADER_SIZE:total])
+        del self._buf[:total]
+        return decode_tcp_payload(body)
+
+    def recv_message(self) -> Optional[dict[str, Any]]:
+        """Read next complete framed message.
+
+        Preserves any buffered partial bytes across socket.timeout so delayed frames
+        never corrupt stream framing. Returns None on clean EOF with empty buffer.
+        """
+        while True:
+            msg = self._try_pop_message()
+            if msg is not None:
+                return msg
+            chunk = self._sock.recv(self._chunk_size)
+            if not chunk:
+                if not self._buf:
+                    return None
+                raise ConnectionError("Unexpected EOF while reading framed TCP message")
+            self._buf.extend(chunk)
+
+
 def send_tcp_message(
     sock: socket.socket,
     msg_type: MessageType | str,
@@ -219,6 +259,30 @@ def send_tcp_message(
     """Encode and transmit a single framed JSON message over TCP."""
     frame = encode_tcp_message(msg_type, payload)
     sock.sendall(frame)
+
+
+def disable_udp_connreset(sock: socket.socket) -> None:
+    """Disable Windows SIO_UDP_CONNRESET (10054) on UDP sockets so ICMP unreachable never breaks recvfrom."""
+    try:
+        # SIO_UDP_CONNRESET = 0x9800000C
+        if hasattr(sock, "ioctl"):
+            sock.ioctl(0x9800000C, False)
+    except Exception:
+        pass
+
+
+def set_exclusive_addr(sock: socket.socket) -> None:
+    """Prevent duplicate port binding on Windows using SO_EXCLUSIVEADDRUSE (SO_REUSEADDR on POSIX)."""
+    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            return
+        except OSError:
+            pass
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    except OSError:
+        pass
 
 
 def encode_discovery_packet(

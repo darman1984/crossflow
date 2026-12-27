@@ -90,8 +90,27 @@ class _POINT(ctypes.Structure):
     _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
 
 
+def _mouse_button_flags(button: MouseButton, is_down: bool) -> tuple[int, int]:
+    if button == MouseButton.LEFT:
+        return (MOUSEEVENTF_LEFTDOWN if is_down else MOUSEEVENTF_LEFTUP), 0
+    if button == MouseButton.RIGHT:
+        return (MOUSEEVENTF_RIGHTDOWN if is_down else MOUSEEVENTF_RIGHTUP), 0
+    if button == MouseButton.MIDDLE:
+        return (MOUSEEVENTF_MIDDLEDOWN if is_down else MOUSEEVENTF_MIDDLEUP), 0
+    if button == MouseButton.X1:
+        return (MOUSEEVENTF_XDOWN if is_down else MOUSEEVENTF_XUP), XBUTTON1
+    if button == MouseButton.X2:
+        return (MOUSEEVENTF_XDOWN if is_down else MOUSEEVENTF_XUP), XBUTTON2
+    return 0, 0
+
+
 class WindowsInputInjector:
-    """Replays remote mouse and keyboard events via Win32 SendInput and detects return edges."""
+    """Replays remote mouse and keyboard events via Win32 SendInput and detects return edges.
+
+    Safety guarantees:
+    - Tracks both pressed keys AND pressed mouse buttons (#4) and releases all on leave/disconnect.
+    - Ignores late key-down / button-down events arriving when inactive (#6-2).
+    """
 
     def __init__(self, return_overshoot_px: int = 3) -> None:
         enable_dpi_awareness()
@@ -100,6 +119,7 @@ class WindowsInputInjector:
         self._entry_edge = "left"
         self._return_overshoot_px = max(1, int(return_overshoot_px))
         self._pressed_keys: set[tuple[int, int, bool]] = set()
+        self._pressed_buttons: set[MouseButton] = set()
         self._bounds = (0, 0, 1920, 1080)
         self.refresh_screen_bounds()
 
@@ -169,10 +189,30 @@ class WindowsInputInjector:
             return x, y
 
     def leave_screen(self) -> None:
-        """Deactivate remote control and safely release any held keys."""
+        """Deactivate remote control and safely release any held keys and mouse buttons (#4)."""
         with self._lock:
             self._active = False
-        self.release_all_keys()
+        self.release_all_inputs()
+
+    def inject_mouse_button(self, button: MouseButton, is_down: bool) -> None:
+        """Inject a mouse button press/release while tracking held state (#4, #6-2)."""
+        if button == MouseButton.NONE:
+            return
+        with self._lock:
+            if is_down and not self._active:
+                return
+            if is_down:
+                self._pressed_buttons.add(button)
+            else:
+                if not self._active and button not in self._pressed_buttons:
+                    return
+                self._pressed_buttons.discard(button)
+
+            flag, mdata = _mouse_button_flags(button, is_down)
+            if flag:
+                inp = _INPUT(type=INPUT_MOUSE)
+                inp.union.mi = _MOUSEINPUT(dx=0, dy=0, mouseData=mdata, dwFlags=flag)
+                self._send_input(inp)
 
     def inject_mouse(self, pkt: MousePacket) -> Optional[tuple[str, float]]:
         """Inject a mouse event. Returns (return_edge, norm_pos) if cursor crosses back to server."""
@@ -189,7 +229,6 @@ class WindowsInputInjector:
                 ny = cy + pkt.dy
                 ov = self._return_overshoot_px
 
-                # Check if cursor pushed back across the entry edge toward the server
                 if self._entry_edge == "left" and nx < min_x - ov:
                     norm = (cy - min_y) / max(height - 1, 1)
                     self.leave_screen()
@@ -213,25 +252,7 @@ class WindowsInputInjector:
                 return None
 
             if pkt.event_type in (MouseEventType.BUTTON_DOWN, MouseEventType.BUTTON_UP):
-                is_down = pkt.event_type == MouseEventType.BUTTON_DOWN
-                flag = 0
-                mdata = 0
-                if pkt.button == MouseButton.LEFT:
-                    flag = MOUSEEVENTF_LEFTDOWN if is_down else MOUSEEVENTF_LEFTUP
-                elif pkt.button == MouseButton.RIGHT:
-                    flag = MOUSEEVENTF_RIGHTDOWN if is_down else MOUSEEVENTF_RIGHTUP
-                elif pkt.button == MouseButton.MIDDLE:
-                    flag = MOUSEEVENTF_MIDDLEDOWN if is_down else MOUSEEVENTF_MIDDLEUP
-                elif pkt.button == MouseButton.X1:
-                    flag = MOUSEEVENTF_XDOWN if is_down else MOUSEEVENTF_XUP
-                    mdata = XBUTTON1
-                elif pkt.button == MouseButton.X2:
-                    flag = MOUSEEVENTF_XDOWN if is_down else MOUSEEVENTF_XUP
-                    mdata = XBUTTON2
-                if flag:
-                    inp = _INPUT(type=INPUT_MOUSE)
-                    inp.union.mi = _MOUSEINPUT(dx=0, dy=0, mouseData=mdata, dwFlags=flag)
-                    self._send_input(inp)
+                self.inject_mouse_button(pkt.button, pkt.event_type == MouseEventType.BUTTON_DOWN)
                 return None
 
             if pkt.event_type == MouseEventType.WHEEL:
@@ -253,36 +274,55 @@ class WindowsInputInjector:
         return None
 
     def inject_key(self, vk_code: int, scan_code: int, is_down: bool, is_extended: bool) -> None:
-        """Inject a keyboard key down/up event via Win32 SendInput."""
-        flags = 0
-        if is_extended:
-            flags |= KEYEVENTF_EXTENDEDKEY
-        if not is_down:
-            flags |= KEYEVENTF_KEYUP
+        """Inject a keyboard key down/up event via Win32 SendInput.
 
+        Ignores late key-down events when screen is inactive (#6-2).
+        """
         key_tuple = (int(vk_code), int(scan_code), bool(is_extended))
         with self._lock:
+            if is_down and not self._active:
+                return
             if is_down:
                 self._pressed_keys.add(key_tuple)
             else:
+                if not self._active and key_tuple not in self._pressed_keys:
+                    return
                 self._pressed_keys.discard(key_tuple)
 
-        inp = _INPUT(type=INPUT_KEYBOARD)
-        inp.union.ki = _KEYBDINPUT(
-            wVk=int(vk_code) & 0xFFFF,
-            wScan=int(scan_code) & 0xFFFF,
-            dwFlags=flags,
-            time=0,
-            dwExtraInfo=0,
-        )
-        self._send_input(inp)
+            flags = 0
+            if is_extended:
+                flags |= KEYEVENTF_EXTENDEDKEY
+            if not is_down:
+                flags |= KEYEVENTF_KEYUP
+
+            inp = _INPUT(type=INPUT_KEYBOARD)
+            inp.union.ki = _KEYBDINPUT(
+                wVk=int(vk_code) & 0xFFFF,
+                wScan=int(scan_code) & 0xFFFF,
+                dwFlags=flags,
+                time=0,
+                dwExtraInfo=0,
+            )
+            self._send_input(inp)
+
+    def release_all_buttons(self) -> None:
+        """Emit button-up events for all mouse buttons currently tracked as pressed (#4)."""
+        with self._lock:
+            held = list(self._pressed_buttons)
+            self._pressed_buttons.clear()
+        for button in held:
+            flag, mdata = _mouse_button_flags(button, is_down=False)
+            if flag:
+                inp = _INPUT(type=INPUT_MOUSE)
+                inp.union.mi = _MOUSEINPUT(dx=0, dy=0, mouseData=mdata, dwFlags=flag)
+                self._send_input(inp)
 
     def release_all_keys(self) -> None:
-        """Emit key-up events for all keys currently tracked as pressed."""
+        """Emit key-up and button-up events for all tracked inputs (#4)."""
         with self._lock:
-            held = list(self._pressed_keys)
+            held_keys = list(self._pressed_keys)
             self._pressed_keys.clear()
-        for vk_code, scan_code, is_extended in held:
+        for vk_code, scan_code, is_extended in held_keys:
             flags = KEYEVENTF_KEYUP | (KEYEVENTF_EXTENDEDKEY if is_extended else 0)
             inp = _INPUT(type=INPUT_KEYBOARD)
             inp.union.ki = _KEYBDINPUT(
@@ -293,3 +333,8 @@ class WindowsInputInjector:
                 dwExtraInfo=0,
             )
             self._send_input(inp)
+        self.release_all_buttons()
+
+    def release_all_inputs(self) -> None:
+        """Alias releasing all held keys and mouse buttons."""
+        self.release_all_keys()

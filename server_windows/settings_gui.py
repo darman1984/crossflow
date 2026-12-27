@@ -32,6 +32,7 @@ from PyQt6.QtWidgets import (
 
 from client_android.adb_uhid_bridge import (
     adb_connect_wireless,
+    adb_get_device_serialno,
     adb_list_devices,
     adb_pair_wireless,
 )
@@ -605,9 +606,18 @@ class SettingsWindow(QMainWindow):
         safety_form = QFormLayout(safety_group)
 
         self.panic_combo = QComboBox()
-        self.panic_combo.addItems(["ScrollLock (항상 Ctrl+Alt+Esc 병행)", "Ctrl+Alt+Esc (항상 ScrollLock 병행)"])
-        if "Ctrl" in self.settings.panic_hotkey:
+        self.panic_combo.addItems([
+            "ScrollLock + Ctrl+Alt+Esc 둘 다 사용 (권장)",
+            "ScrollLock만 사용",
+            "Ctrl+Alt+Esc만 사용",
+        ])
+        hk = (self.settings.panic_hotkey or "Both").strip().lower()
+        if hk == "scrolllock":
             self.panic_combo.setCurrentIndex(1)
+        elif hk == "ctrl+alt+esc":
+            self.panic_combo.setCurrentIndex(2)
+        else:
+            self.panic_combo.setCurrentIndex(0)
         safety_form.addRow("비상 탈출 단축키:", self.panic_combo)
 
         self.hb_timeout_spin = QDoubleSpinBox()
@@ -706,16 +716,19 @@ class SettingsWindow(QMainWindow):
         w = matched.width if matched else self.settings.android_default_width
         h = matched.height if matched else self.settings.android_default_height
         dpi = matched.dpi_scale if matched else 2.5
+        hw_serial = (matched.hardware_id if matched and matched.hardware_id else adb_get_device_serialno(self.settings.adb_path, addr))
 
-        dev_id = f"android-{addr.replace(':', '_')}"
+        # Use hardware-stable ro.serialno so wireless port changes don't duplicate devices (#20)
+        dev_id = f"android-{hw_serial}"
+        existing = self.device_store.get(dev_id)
         rec = DeviceRecord(
             device_id=dev_id,
-            name=model,
+            name=existing.name if existing else model,
             device_type="android",
             psk="adb",
             last_ip=addr.split(":")[0] if ":" in addr else "",
             adb_serial=addr,
-            blocked=False,
+            blocked=existing.blocked if existing else False,
             screen_width=w,
             screen_height=h,
             dpi_scale=dpi,
@@ -858,9 +871,15 @@ class SettingsWindow(QMainWindow):
         self.settings.enable_corner_deadzone = self.chk_corner.isChecked()
         self.settings.corner_deadzone_px = int(self.corner_spin.value())
         self.settings.mouse_sensitivity = float(self.sens_spin.value())
-        self.settings.panic_hotkey = "ScrollLock" if self.panic_combo.currentIndex() == 0 else "Ctrl+Alt+Esc"
+        idx = self.panic_combo.currentIndex()
+        self.settings.panic_hotkey = "ScrollLock" if idx == 1 else ("Ctrl+Alt+Esc" if idx == 2 else "Both")
         self.settings.heartbeat_timeout_sec = float(self.hb_timeout_spin.value())
         self.settings.clipboard_sync_enabled = self.chk_clipboard.isChecked()
+        ports_changed = (
+            int(self.port_disc.value()) != self.settings.discovery_port
+            or int(self.port_ctrl.value()) != self.settings.control_port
+            or int(self.port_mouse.value()) != self.settings.mouse_port
+        )
         self.settings.discovery_port = int(self.port_disc.value())
         self.settings.control_port = int(self.port_ctrl.value())
         self.settings.mouse_port = int(self.port_mouse.value())
@@ -868,7 +887,8 @@ class SettingsWindow(QMainWindow):
 
         save_settings(self.settings)
         self.on_settings_saved(self.settings)
-        QMessageBox.information(self, APP_NAME, "설정이 저장되고 즉시 적용되었습니다.")
+        extra = "\n(변경된 네트워크 포트로 서버 소켓을 자동 재시작했습니다.)" if ports_changed else ""
+        QMessageBox.information(self, APP_NAME, f"설정이 저장되고 즉시 적용되었습니다.{extra}")
 
     def _tick_ui(self) -> None:
         state = self.pairing_manager.get_active_state()

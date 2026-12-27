@@ -53,14 +53,11 @@ VK_RCONTROL = 0xA3
 VK_MENU = 0x12
 VK_LMENU = 0xA4
 VK_RMENU = 0xA5
-VK_SHIFT = 0x10
-VK_LSHIFT = 0xA0
-VK_RSHIFT = 0xA1
-VK_LWIN = 0x5B
-VK_RWIN = 0x5C
 
 LRESULT = ctypes.c_ssize_t
 ULONG_PTR = ctypes.c_size_t
+
+ERROR_ALREADY_EXISTS = 183
 
 
 class _POINT(ctypes.Structure):
@@ -106,6 +103,44 @@ def _cleanup_all_hooks() -> None:
 atexit.register(_cleanup_all_hooks)
 
 
+class SingleInstanceGuard:
+    """Windows named mutex guard preventing duplicate server instances on the same host."""
+
+    def __init__(self, name: str = "Global\\CrossFlowServerSingleInstance") -> None:
+        self._name = name
+        self._handle: Optional[int] = None
+
+    def acquire(self) -> bool:
+        if sys.platform != "win32":
+            return True
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        kernel32.GetLastError.restype = wintypes.DWORD
+
+        handle = kernel32.CreateMutexW(None, False, self._name)
+        if not handle:
+            # Fallback to Local namespace if Global is restricted
+            local_name = self._name.replace("Global\\", "Local\\")
+            handle = kernel32.CreateMutexW(None, False, local_name)
+        if not handle:
+            return True
+        last_err = int(kernel32.GetLastError())
+        if last_err == ERROR_ALREADY_EXISTS:
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+            return False
+        self._handle = int(handle)
+        return True
+
+    def release(self) -> None:
+        if sys.platform == "win32" and self._handle:
+            try:
+                ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self._handle))
+            except Exception:
+                pass
+            self._handle = None
+
+
 def set_cursor_pos(x: int, y: int) -> bool:
     """Safely warp the Windows cursor to (x, y)."""
     if sys.platform != "win32":
@@ -126,13 +161,37 @@ def get_cursor_pos() -> tuple[int, int]:
     return (0, 0)
 
 
+def _decode_mouse_button(w_param: int, mouse_data: int) -> tuple[Optional[MouseEventType], MouseButton]:
+    if w_param == WM_LBUTTONDOWN:
+        return MouseEventType.BUTTON_DOWN, MouseButton.LEFT
+    if w_param == WM_LBUTTONUP:
+        return MouseEventType.BUTTON_UP, MouseButton.LEFT
+    if w_param == WM_RBUTTONDOWN:
+        return MouseEventType.BUTTON_DOWN, MouseButton.RIGHT
+    if w_param == WM_RBUTTONUP:
+        return MouseEventType.BUTTON_UP, MouseButton.RIGHT
+    if w_param == WM_MBUTTONDOWN:
+        return MouseEventType.BUTTON_DOWN, MouseButton.MIDDLE
+    if w_param == WM_MBUTTONUP:
+        return MouseEventType.BUTTON_UP, MouseButton.MIDDLE
+    if w_param == WM_XBUTTONDOWN:
+        xbtn = (mouse_data >> 16) & 0xFFFF
+        return MouseEventType.BUTTON_DOWN, (MouseButton.X1 if xbtn == 1 else MouseButton.X2)
+    if w_param == WM_XBUTTONUP:
+        xbtn = (mouse_data >> 16) & 0xFFFF
+        return MouseEventType.BUTTON_UP, (MouseButton.X1 if xbtn == 1 else MouseButton.X2)
+    return None, MouseButton.NONE
+
+
 class LowLevelInputHook:
     """Manages Win32 WH_MOUSE_LL and WH_KEYBOARD_LL on a dedicated message-loop thread.
 
-    - In LOCAL mode: observes mouse movement to detect screen edge transitions without blocking input.
-    - In REMOTE mode: parks the local cursor at an anchor coordinate, suppresses local input,
-      and streams relative mouse deltas, clicks, wheel events, and keystrokes to callbacks.
-    - Panic Switch (`Scroll Lock` or `Ctrl+Alt+Esc`) always overrides REMOTE mode immediately.
+    Safety guarantees:
+    - Edge-crossing mouse move that triggers REMOTE mode is immediately suppressed (no cursor jump).
+    - Keys/buttons already held locally before switching have their UP events passed through
+      to local Windows so modifiers like Ctrl never get stuck on the main PC.
+    - Configurable Panic Switch (`Both`, `ScrollLock`, or `Ctrl+Alt+Esc`) always overrides REMOTE mode.
+    - Non-blocking callback discipline: callbacks must enqueue work and return immediately.
     """
 
     def __init__(
@@ -143,6 +202,7 @@ class LowLevelInputHook:
         on_panic: Optional[Callable[[str], None]] = None,
         anchor_pos: tuple[int, int] = (960, 540),
         mouse_sensitivity: float = 1.0,
+        panic_hotkey: str = "Both",
     ) -> None:
         self.on_local_mouse_move = on_local_mouse_move
         self.on_remote_mouse = on_remote_mouse
@@ -151,10 +211,18 @@ class LowLevelInputHook:
 
         self._anchor_x, self._anchor_y = int(anchor_pos[0]), int(anchor_pos[1])
         self._mouse_sensitivity = float(mouse_sensitivity)
+        self._panic_hotkey = self._normalize_panic_hotkey(panic_hotkey)
 
         self._remote_mode = False
         self._lock = threading.RLock()
-        self._pressed_vks: set[int] = set()
+
+        # Physical pressed keys (for accurate modifier detection across mode switches)
+        self._physical_pressed_vks: set[int] = set()
+        # Keys/buttons pressed while in LOCAL mode whose matching UP must reach local OS
+        self._local_pressed_vks: set[int] = set()
+        self._pass_up_vks: set[int] = set()
+        self._local_pressed_buttons: set[MouseButton] = set()
+        self._pass_up_buttons: set[MouseButton] = set()
 
         self._running = False
         self._thread: Optional[threading.Thread] = None
@@ -163,15 +231,31 @@ class LowLevelInputHook:
         self._mouse_hook: Optional[int] = None
         self._kbd_hook: Optional[int] = None
 
-        # Keep strong references to ctypes callbacks so GC never collects them
         self._mouse_proc_ref: Optional[object] = None
         self._kbd_proc_ref: Optional[object] = None
 
         _ACTIVE_HOOKS.append(weakref.ref(self))
 
+    @staticmethod
+    def _normalize_panic_hotkey(mode: str) -> str:
+        low = (mode or "").strip().lower()
+        if low in ("scrolllock", "scroll_lock", "scroll"):
+            return "ScrollLock"
+        if low in ("ctrl+alt+esc", "ctrl_alt_esc"):
+            return "Ctrl+Alt+Esc"
+        return "Both"
+
     @property
     def is_remote_mode(self) -> bool:
         return self._remote_mode
+
+    @property
+    def panic_hotkey(self) -> str:
+        return self._panic_hotkey
+
+    def set_panic_hotkey(self, mode: str) -> None:
+        with self._lock:
+            self._panic_hotkey = self._normalize_panic_hotkey(mode)
 
     def set_anchor(self, x: int, y: int) -> None:
         with self._lock:
@@ -183,11 +267,16 @@ class LowLevelInputHook:
             self._mouse_sensitivity = max(0.1, min(5.0, float(sensitivity)))
 
     def enter_remote_mode(self) -> None:
-        """Lock local input and anchor cursor at primary monitor center."""
+        """Lock local input and anchor cursor at primary monitor center.
+
+        Snapshots any currently held local keys/buttons so their subsequent UP events
+        are allowed to reach local Windows instead of being swallowed.
+        """
         with self._lock:
             if self._remote_mode:
                 return
-            self._pressed_vks.clear()
+            self._pass_up_vks = set(self._local_pressed_vks)
+            self._pass_up_buttons = set(self._local_pressed_buttons)
             set_cursor_pos(self._anchor_x, self._anchor_y)
             self._remote_mode = True
             logger.info("InputHook -> REMOTE mode (anchor=%d,%d)", self._anchor_x, self._anchor_y)
@@ -197,7 +286,8 @@ class LowLevelInputHook:
         with self._lock:
             was_remote = self._remote_mode
             self._remote_mode = False
-            self._pressed_vks.clear()
+            self._pass_up_vks.clear()
+            self._pass_up_buttons.clear()
         if restore_pos is not None:
             set_cursor_pos(restore_pos[0], restore_pos[1])
         if was_remote:
@@ -234,17 +324,139 @@ class LowLevelInputHook:
         self._thread_id = None
 
     def _is_ctrl_pressed(self) -> bool:
-        return bool(self._pressed_vks.intersection({VK_CONTROL, VK_LCONTROL, VK_RCONTROL}))
+        return bool(self._physical_pressed_vks.intersection({VK_CONTROL, VK_LCONTROL, VK_RCONTROL}))
 
     def _is_alt_pressed(self) -> bool:
-        return bool(self._pressed_vks.intersection({VK_MENU, VK_LMENU, VK_RMENU}))
+        return bool(self._physical_pressed_vks.intersection({VK_MENU, VK_LMENU, VK_RMENU}))
+
+    def _matches_panic_hotkey(self, vk: int, is_down: bool) -> bool:
+        if not is_down:
+            return False
+        mode = self._panic_hotkey
+        scroll_hit = vk == VK_SCROLL
+        esc_hit = vk == VK_ESCAPE and self._is_ctrl_pressed() and self._is_alt_pressed()
+        if mode == "ScrollLock":
+            return scroll_hit
+        if mode == "Ctrl+Alt+Esc":
+            return esc_hit
+        return scroll_hit or esc_hit
 
     def _trigger_panic(self, reason: str) -> None:
         self.exit_remote_mode()
         cb = self.on_panic
         if cb:
-            # Dispatch on worker thread so we never block the Windows low-level hook callback!
             threading.Thread(target=cb, args=(reason,), daemon=True).start()
+
+    # ------------------------------------------------------------------
+    # Pure event decision methods (used by hook procs & unit tests)
+    # ------------------------------------------------------------------
+    def process_mouse_event(self, w_param: int, x: int, y: int, mouse_data: int = 0) -> bool:
+        """Process a raw mouse hook event. Returns True to suppress local delivery."""
+        btn_ev, btn = _decode_mouse_button(w_param, mouse_data)
+
+        if not self._remote_mode:
+            if btn_ev == MouseEventType.BUTTON_DOWN and btn != MouseButton.NONE:
+                self._local_pressed_buttons.add(btn)
+            elif btn_ev == MouseEventType.BUTTON_UP and btn != MouseButton.NONE:
+                self._local_pressed_buttons.discard(btn)
+
+            if w_param == WM_MOUSEMOVE:
+                cb = self.on_local_mouse_move
+                if cb:
+                    try:
+                        cb(x, y)
+                    except Exception:
+                        pass
+                # Critical (#2): if callback transitioned into REMOTE mode and anchored cursor,
+                # suppress this edge-move event so Windows doesn't move the cursor back to edge!
+                if self._remote_mode:
+                    return True
+            return False
+
+        # REMOTE mode: let UP events for locally-held buttons pass through to main PC (#6-1)
+        if btn_ev == MouseEventType.BUTTON_UP and btn in self._pass_up_buttons:
+            self._pass_up_buttons.discard(btn)
+            self._local_pressed_buttons.discard(btn)
+            return False
+
+        self._dispatch_remote_mouse(w_param, x, y, mouse_data, btn_ev, btn)
+        return True
+
+    def process_key_event(self, w_param: int, vk: int, scan: int, is_extended: bool) -> bool:
+        """Process a raw keyboard hook event. Returns True to suppress local delivery."""
+        is_down = w_param in (WM_KEYDOWN, WM_SYSKEYDOWN)
+        is_up = w_param in (WM_KEYUP, WM_SYSKEYUP)
+
+        if is_down:
+            self._physical_pressed_vks.add(vk)
+        elif is_up:
+            self._physical_pressed_vks.discard(vk)
+
+        if not self._remote_mode:
+            if is_down:
+                self._local_pressed_vks.add(vk)
+            elif is_up:
+                self._local_pressed_vks.discard(vk)
+            return False
+
+        # REMOTE mode: check configured Panic Switch first (#17)
+        if self._matches_panic_hotkey(vk, is_down):
+            self._trigger_panic(f"비상 탈출 단축키 입력 ({self._panic_hotkey})")
+            return True
+
+        # Let UP events for keys that were pressed locally BEFORE switching pass through (#6-1)
+        if is_up and vk in self._pass_up_vks:
+            self._pass_up_vks.discard(vk)
+            self._local_pressed_vks.discard(vk)
+            return False
+
+        if is_down or is_up:
+            cb = self.on_remote_key
+            if cb:
+                try:
+                    cb(vk, scan, is_down, is_extended)
+                except Exception:
+                    pass
+        return True
+
+    def _dispatch_remote_mouse(
+        self,
+        w_param: int,
+        x: int,
+        y: int,
+        mouse_data: int,
+        btn_ev: Optional[MouseEventType],
+        btn: MouseButton,
+    ) -> None:
+        cb = self.on_remote_mouse
+        if cb is None:
+            return
+        try:
+            if w_param == WM_MOUSEMOVE:
+                raw_dx = x - self._anchor_x
+                raw_dy = y - self._anchor_y
+                if raw_dx == 0 and raw_dy == 0:
+                    return
+                if self._mouse_sensitivity != 1.0:
+                    dx = int(round(raw_dx * self._mouse_sensitivity))
+                    dy = int(round(raw_dy * self._mouse_sensitivity))
+                    if dx == 0 and raw_dx != 0:
+                        dx = 1 if raw_dx > 0 else -1
+                    if dy == 0 and raw_dy != 0:
+                        dy = 1 if raw_dy > 0 else -1
+                else:
+                    dx, dy = raw_dx, raw_dy
+                cb(MouseEventType.MOVE, MouseButton.NONE, dx, dy)
+            elif btn_ev is not None and btn != MouseButton.NONE:
+                cb(btn_ev, btn, 0, 0)
+            elif w_param == WM_MOUSEWHEEL:
+                delta = ctypes.c_short((mouse_data >> 16) & 0xFFFF).value
+                cb(MouseEventType.WHEEL, MouseButton.NONE, 0, int(delta))
+            elif w_param == WM_MOUSEHWHEEL:
+                delta = ctypes.c_short((mouse_data >> 16) & 0xFFFF).value
+                cb(MouseEventType.HWHEEL, MouseButton.NONE, int(delta), 0)
+        except Exception:
+            pass
 
     def _hook_loop(self) -> None:
         user32 = ctypes.windll.user32
@@ -262,53 +474,22 @@ class LowLevelInputHook:
         def mouse_proc(n_code: int, w_param: int, l_param: int) -> int:
             if n_code >= 0:
                 info = ctypes.cast(l_param, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
-                # Ignore our own SetCursorPos / injected events
                 if not (info.flags & LLMHF_INJECTED):
-                    if not self._remote_mode:
-                        if w_param == WM_MOUSEMOVE:
-                            cb = self.on_local_mouse_move
-                            if cb:
-                                try:
-                                    cb(int(info.pt.x), int(info.pt.y))
-                                except Exception:
-                                    pass
-                    else:
-                        self._handle_remote_mouse(w_param, info)
-                        return 1  # Suppress local mouse action
+                    if self.process_mouse_event(int(w_param), int(info.pt.x), int(info.pt.y), int(info.mouseData)):
+                        return 1
             return int(user32.CallNextHookEx(self._mouse_hook, n_code, w_param, l_param))
 
         def kbd_proc(n_code: int, w_param: int, l_param: int) -> int:
             if n_code >= 0:
                 info = ctypes.cast(l_param, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
                 if not (info.flags & LLKHF_INJECTED):
-                    vk = int(info.vkCode)
-                    scan = int(info.scanCode)
-                    is_down = w_param in (WM_KEYDOWN, WM_SYSKEYDOWN)
-                    is_up = w_param in (WM_KEYUP, WM_SYSKEYUP)
-                    is_extended = bool(info.flags & LLKHF_EXTENDED)
-
-                    if is_down:
-                        self._pressed_vks.add(vk)
-                    elif is_up:
-                        self._pressed_vks.discard(vk)
-
-                    if self._remote_mode:
-                        # Emergency Panic Switch: Scroll Lock OR Ctrl+Alt+Esc
-                        if is_down and (
-                            vk == VK_SCROLL
-                            or (vk == VK_ESCAPE and self._is_ctrl_pressed() and self._is_alt_pressed())
-                        ):
-                            self._trigger_panic("비상 탈출 단축키 입력")
-                            return 1
-
-                        if is_down or is_up:
-                            cb = self.on_remote_key
-                            if cb:
-                                try:
-                                    cb(vk, scan, is_down, is_extended)
-                                except Exception:
-                                    pass
-                        return 1  # Suppress local keyboard action
+                    if self.process_key_event(
+                        int(w_param),
+                        int(info.vkCode),
+                        int(info.scanCode),
+                        bool(info.flags & LLKHF_EXTENDED),
+                    ):
+                        return 1
             return int(user32.CallNextHookEx(self._kbd_hook, n_code, w_param, l_param))
 
         self._mouse_proc_ref = _HOOKPROC(mouse_proc)
@@ -337,52 +518,3 @@ class LowLevelInputHook:
                 self._kbd_hook = None
             self._remote_mode = False
             logger.info("Win32 low-level hooks cleanly unhooked.")
-
-    def _handle_remote_mouse(self, w_param: int, info: _MSLLHOOKSTRUCT) -> None:
-        cb = self.on_remote_mouse
-        if cb is None:
-            return
-        try:
-            if w_param == WM_MOUSEMOVE:
-                raw_dx = int(info.pt.x) - self._anchor_x
-                raw_dy = int(info.pt.y) - self._anchor_y
-                if raw_dx == 0 and raw_dy == 0:
-                    return
-                if self._mouse_sensitivity != 1.0:
-                    dx = int(round(raw_dx * self._mouse_sensitivity))
-                    dy = int(round(raw_dy * self._mouse_sensitivity))
-                    if dx == 0 and raw_dx != 0:
-                        dx = 1 if raw_dx > 0 else -1
-                    if dy == 0 and raw_dy != 0:
-                        dy = 1 if raw_dy > 0 else -1
-                else:
-                    dx, dy = raw_dx, raw_dy
-                cb(MouseEventType.MOVE, MouseButton.NONE, dx, dy)
-            elif w_param == WM_LBUTTONDOWN:
-                cb(MouseEventType.BUTTON_DOWN, MouseButton.LEFT, 0, 0)
-            elif w_param == WM_LBUTTONUP:
-                cb(MouseEventType.BUTTON_UP, MouseButton.LEFT, 0, 0)
-            elif w_param == WM_RBUTTONDOWN:
-                cb(MouseEventType.BUTTON_DOWN, MouseButton.RIGHT, 0, 0)
-            elif w_param == WM_RBUTTONUP:
-                cb(MouseEventType.BUTTON_UP, MouseButton.RIGHT, 0, 0)
-            elif w_param == WM_MBUTTONDOWN:
-                cb(MouseEventType.BUTTON_DOWN, MouseButton.MIDDLE, 0, 0)
-            elif w_param == WM_MBUTTONUP:
-                cb(MouseEventType.BUTTON_UP, MouseButton.MIDDLE, 0, 0)
-            elif w_param == WM_XBUTTONDOWN:
-                xbtn = (info.mouseData >> 16) & 0xFFFF
-                btn = MouseButton.X1 if xbtn == 1 else MouseButton.X2
-                cb(MouseEventType.BUTTON_DOWN, btn, 0, 0)
-            elif w_param == WM_XBUTTONUP:
-                xbtn = (info.mouseData >> 16) & 0xFFFF
-                btn = MouseButton.X1 if xbtn == 1 else MouseButton.X2
-                cb(MouseEventType.BUTTON_UP, btn, 0, 0)
-            elif w_param == WM_MOUSEWHEEL:
-                delta = ctypes.c_short((info.mouseData >> 16) & 0xFFFF).value
-                cb(MouseEventType.WHEEL, MouseButton.NONE, 0, int(delta))
-            elif w_param == WM_MOUSEHWHEEL:
-                delta = ctypes.c_short((info.mouseData >> 16) & 0xFFFF).value
-                cb(MouseEventType.HWHEEL, MouseButton.NONE, int(delta), 0)
-        except Exception:
-            pass

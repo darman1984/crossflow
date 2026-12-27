@@ -66,7 +66,7 @@ class AppSettings:
     mouse_sensitivity: float = 1.0
 
     # Safety & panic switch
-    panic_hotkey: str = "ScrollLock"  # "ScrollLock" or "Ctrl+Alt+Esc"
+    panic_hotkey: str = "Both"  # "Both", "ScrollLock", or "Ctrl+Alt+Esc"
     heartbeat_timeout_sec: float = HEARTBEAT_TIMEOUT_SEC
 
     # Clipboard sync

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import logging
+import queue
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 # Ensure project root is importable when invoked directly
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -16,12 +17,12 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from PyQt6.QtCore import QObject, Qt, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
-from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 from client_android.adb_uhid_bridge import AdbUhidBridge
 from server_windows.clipboard_sync import ClipboardSyncManager
 from server_windows.edge_detector import EdgeDetector
-from server_windows.input_hook import LowLevelInputHook
+from server_windows.input_hook import LowLevelInputHook, SingleInstanceGuard
 from server_windows.monitor_info import (
     compute_virtual_bounds,
     enable_dpi_awareness,
@@ -49,7 +50,11 @@ class ServerSignals(QObject):
 
 
 class CrossFlowServerController:
-    """Orchestrates MonitorInfo, InputHook, EdgeDetector, NetServer, ClipboardSync, and Android UHID."""
+    """Orchestrates MonitorInfo, InputHook, EdgeDetector, NetServer, ClipboardSync, and Android UHID.
+
+    - Uses a dedicated FIFO dispatch queue (#11) so low-level Win32 hook callbacks never block on I/O.
+    - Strictly validates device ownership on remote leave / disconnect events (#5, #9).
+    """
 
     def __init__(self, signals: ServerSignals) -> None:
         self.signals = signals
@@ -62,6 +67,11 @@ class CrossFlowServerController:
         self._monitors: list[MonitorRect] = []
         self._android_bridges: dict[str, AdbUhidBridge] = {}
         self._return_cooldown_until: float = 0.0
+
+        # Non-blocking FIFO dispatch queue for hook -> network/ADB I/O (#11)
+        self._dispatch_queue: queue.SimpleQueue[Optional[tuple[str, Any]]] = queue.SimpleQueue()
+        self._dispatch_running = False
+        self._dispatch_thread: Optional[threading.Thread] = None
 
         self.edge_detector = EdgeDetector(
             monitors=[],
@@ -89,6 +99,7 @@ class CrossFlowServerController:
             on_remote_key=self._on_remote_key,
             on_panic=self._on_panic,
             mouse_sensitivity=self.settings.mouse_sensitivity,
+            panic_hotkey=self.settings.panic_hotkey,
         )
 
         self.clipboard = ClipboardSyncManager(
@@ -119,7 +130,6 @@ class CrossFlowServerController:
                 height=vh,
                 dpi_scale=primary.dpi_scale,
             )
-            # Ensure every registered device has an up-to-date node
             for dev in self.device_store.list_all():
                 self.topology_store.ensure_device_node(dev)
             self.input_hook.set_anchor(anchor[0], anchor[1])
@@ -133,7 +143,13 @@ class CrossFlowServerController:
             )
 
     def apply_settings(self, settings: AppSettings) -> None:
+        ports_changed = (
+            settings.discovery_port != self.settings.discovery_port
+            or settings.control_port != self.settings.control_port
+            or settings.mouse_port != self.settings.mouse_port
+        )
         self.settings = settings
+        self.net_server.settings = settings
         self.edge_detector.update_options(
             edge_margin_px=settings.edge_trigger_margin_px,
             enable_corner_deadzone=settings.enable_corner_deadzone,
@@ -141,9 +157,19 @@ class CrossFlowServerController:
             edge_dwell_ms=settings.edge_dwell_ms,
         )
         self.input_hook.set_mouse_sensitivity(settings.mouse_sensitivity)
+        self.input_hook.set_panic_hotkey(settings.panic_hotkey)
         self.clipboard.enabled = settings.clipboard_sync_enabled
+        if ports_changed:
+            logger.info("Network ports changed -> restarting NetServer (#16)")
+            self.net_server.restart()
 
     def start(self) -> None:
+        self._dispatch_running = True
+        self._dispatch_thread = threading.Thread(
+            target=self._dispatch_loop, name="CrossFlow-InputDispatch", daemon=True
+        )
+        self._dispatch_thread.start()
+
         self.net_server.start()
         self.clipboard.start()
         ok = self.input_hook.start()
@@ -151,16 +177,41 @@ class CrossFlowServerController:
             logger.warning("Low-level Win32 input hook could not be installed.")
         self.signals.mode_changed.emit("local", "로컬 메인 PC 제어 중")
 
-        # Try connecting previously registered Android devices in the background
         threading.Thread(target=self._auto_connect_android_devices, daemon=True).start()
 
     def stop(self) -> None:
         self.panic_release("서버 종료")
         self.input_hook.stop()
+        self._dispatch_running = False
+        self._dispatch_queue.put(None)
+        if self._dispatch_thread and self._dispatch_thread.is_alive():
+            self._dispatch_thread.join(timeout=1.5)
         self.clipboard.stop()
         for did in list(self._android_bridges.keys()):
             self.disconnect_android_device(did)
         self.net_server.stop()
+
+    def _dispatch_loop(self) -> None:
+        """Processes queued hook events strictly in FIFO order off the Win32 hook thread (#11)."""
+        while self._dispatch_running:
+            item = self._dispatch_queue.get()
+            if item is None:
+                break
+            kind, args = item
+            try:
+                if kind == "enter":
+                    target_id, entry_edge, norm_pos = args
+                    ok = self.net_server.send_enter_screen(target_id, entry_edge, norm_pos)
+                    if not ok:
+                        self.panic_release("원격 화면 진입 실패", expected_device_id=target_id)
+                elif kind == "mouse":
+                    ev_type, btn, dx, dy = args
+                    self.net_server.send_mouse_to_active(ev_type, btn, dx, dy)
+                elif kind == "key":
+                    vk, scan, is_down, is_ext = args
+                    self.net_server.send_key_to_active(vk, scan, is_down, is_ext)
+            except Exception as exc:
+                logger.debug("Input dispatch error (%s): %s", kind, exc)
 
     def _auto_connect_android_devices(self) -> None:
         for dev in self.device_store.list_all():
@@ -196,11 +247,13 @@ class CrossFlowServerController:
         with self._lock:
             bridge = self._android_bridges.pop(device_id, None)
         if bridge is not None:
+            if self.net_server.active_target_id == device_id:
+                self.panic_release("Android 연결 해제", expected_device_id=device_id)
             self.net_server.unregister_virtual_target(device_id)
             bridge.disconnect()
 
     # ------------------------------------------------------------------
-    # KVM Switching & Safety Handlers
+    # KVM Switching & Safety Handlers (hook callbacks are non-blocking, #11)
     # ------------------------------------------------------------------
     def _on_local_mouse_move(self, x: int, y: int) -> None:
         now = time.monotonic()
@@ -215,34 +268,50 @@ class CrossFlowServerController:
         if tr is None:
             return
 
-        if self.net_server.send_enter_screen(tr.target_node_id, tr.target_entry_edge, tr.norm_pos):
-            self.input_hook.enter_remote_mode()
-            rec = self.device_store.get(tr.target_node_id)
-            label = rec.name if rec else tr.target_node_id
-            self.signals.mode_changed.emit("remote", f"원격 제어 중: {label}")
+        # Enter remote mode synchronously so input_hook immediately suppresses the triggering
+        # edge-move (#2), then enqueue ENTER_SCREEN so the hook callback never blocks on I/O (#11).
+        self.net_server.set_active_target(tr.target_node_id)
+        self.input_hook.enter_remote_mode()
+        self._dispatch_queue.put(("enter", (tr.target_node_id, tr.target_entry_edge, tr.norm_pos)))
+
+        rec = self.device_store.get(tr.target_node_id)
+        label = rec.name if rec else tr.target_node_id
+        self.signals.mode_changed.emit("remote", f"원격 제어 중: {label}")
 
     def _on_remote_mouse(self, ev_type: MouseEventType, btn: MouseButton, dx: int, dy: int) -> None:
-        self.net_server.send_mouse_to_active(ev_type, btn, dx, dy)
+        self._dispatch_queue.put(("mouse", (ev_type, btn, dx, dy)))
 
     def _on_remote_key(self, vk: int, scan: int, is_down: bool, is_ext: bool) -> None:
-        self.net_server.send_key_to_active(vk, scan, is_down, is_ext)
+        self._dispatch_queue.put(("key", (vk, scan, is_down, is_ext)))
 
     def _on_remote_leave(self, device_id: str, return_edge: str, norm_pos: float) -> None:
-        if self.net_server.active_target_id != device_id and not self.input_hook.is_remote_mode:
+        # Only honor LEAVE_SCREEN from the currently controlled target (#9)
+        if self.net_server.active_target_id != device_id:
             return
         rx, ry = self.edge_detector.map_return_point(device_id, return_edge, norm_pos, inset_px=10)
         self._return_cooldown_until = time.monotonic() + 0.18
-        self.net_server.set_active_target(None)
+        self.net_server.clear_active_target_if(device_id)
         self.input_hook.exit_remote_mode(restore_pos=(rx, ry))
         self.signals.mode_changed.emit("local", "로컬 메인 PC 제어 중")
 
-    def panic_release(self, reason: str = "사용자 비상 탈출") -> None:
+    def panic_release(
+        self,
+        reason: str = "사용자 비상 탈출",
+        expected_device_id: Optional[str] = None,
+    ) -> bool:
+        """Restore local control first, then release keys/buttons on the active target (#5, #9)."""
         active = self.net_server.active_target_id
+        if expected_device_id is not None and active != expected_device_id:
+            return False
+
         self._return_cooldown_until = time.monotonic() + 0.35
+        # 1) Immediately restore local input so the user is never trapped
         self.input_hook.exit_remote_mode()
+        # 2) Send RELEASE_ALL_KEYS + PANIC_RELEASE to active target and clear active_target_id (#5)
         if active:
             self.net_server.send_leave_and_release(active, reason=reason)
         self.signals.mode_changed.emit("local", "로컬 메인 PC 제어 중")
+        return True
 
     def _on_panic(self, reason: str) -> None:
         logger.warning("PANIC SWITCH activated: %s", reason)
@@ -250,10 +319,14 @@ class CrossFlowServerController:
         self.signals.toast_requested.emit("비상 탈출(Panic Switch)", f"메인 PC로 즉시 복귀했습니다. ({reason})")
 
     def _on_active_client_lost(self, device_id: str, reason: str) -> None:
-        logger.warning("Active target lost (%s): %s", device_id, reason)
-        if self.input_hook.is_remote_mode or self.net_server.active_target_id == device_id:
-            self.panic_release(reason)
-            self.signals.toast_requested.emit("연결 끊김 안전 복귀", f"원격 기기 연결이 끊겨 메인 PC로 복귀했습니다. ({reason})")
+        logger.warning("Target lost (%s): %s", device_id, reason)
+        # Only exit remote mode if the lost device is the currently active target (#9)
+        if self.net_server.active_target_id == device_id:
+            self.panic_release(reason, expected_device_id=device_id)
+            self.signals.toast_requested.emit(
+                "연결 끊김 안전 복귀",
+                f"원격 기기 연결이 끊겨 메인 PC로 복귀했습니다. ({reason})",
+            )
         self.signals.clients_changed.emit()
 
     def _on_clients_changed(self) -> None:
@@ -268,7 +341,6 @@ class CrossFlowServerController:
         if not self.settings.clipboard_sync_enabled:
             return
         self.clipboard.apply_remote_text(text)
-        # Relay to other connected clients as well
         self.net_server.broadcast_clipboard(text, exclude_device_id=device_id)
 
 
@@ -282,7 +354,6 @@ def _make_tray_icon(color_hex: str) -> QIcon:
     p.drawRoundedRect(6, 6, 52, 52, 14, 14)
     p.setPen(QColor("#FFFFFF"))
     p.setBrush(QColor("#FFFFFF"))
-    # Two linked monitor squares glyph
     p.drawRoundedRect(14, 20, 16, 22, 3, 3)
     p.drawRoundedRect(34, 20, 16, 22, 3, 3)
     p.end()
@@ -294,6 +365,16 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName(APP_NAME)
+
+    # Prevent duplicate server instances from fighting over ports/hooks (#12)
+    instance_guard = SingleInstanceGuard("Global\\CrossFlowServerSingleInstance")
+    if not instance_guard.acquire():
+        QMessageBox.warning(
+            None,
+            APP_NAME,
+            "CrossFlow 서버가 이미 실행 중입니다.\n시스템 트레이 아이콘을 확인해 주세요.",
+        )
+        return 1
 
     signals = ServerSignals()
     controller = CrossFlowServerController(signals)
@@ -355,6 +436,7 @@ def main() -> int:
 
     def _quit() -> None:
         controller.stop()
+        instance_guard.release()
         tray.hide()
         app.quit()
 
@@ -391,16 +473,18 @@ def main() -> int:
 
     controller.start()
 
-    # Open settings window on startup so user can immediately register devices / arrange topology
     window.show()
     tray.showMessage(
         f"{APP_NAME} 서버 실행됨",
-        "비상 탈출 단축키: Scroll Lock 또는 Ctrl+Alt+Esc",
+        f"비상 탈출 단축키: {controller.settings.panic_hotkey}",
         QSystemTrayIcon.MessageIcon.Information,
         3000,
     )
 
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        instance_guard.release()
 
 
 if __name__ == "__main__":

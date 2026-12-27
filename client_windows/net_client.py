@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -18,7 +19,6 @@ from shared.config import (
     CONTROL_PORT,
     DISCOVERY_PORT,
     HEARTBEAT_INTERVAL_SEC,
-    HEARTBEAT_TIMEOUT_SEC,
     MOUSE_UDP_PORT,
     RECONNECT_BASE_DELAY_SEC,
     RECONNECT_MAX_DELAY_SEC,
@@ -30,15 +30,20 @@ from shared.crypto_auth import compute_hmac
 from shared.protocol import (
     MOUSE_PACKET_SIZE,
     MessageType,
+    MouseButton,
+    TcpMessageReader,
     decode_discovery_packet,
+    disable_udp_connreset,
     encode_discovery_packet,
     is_seq_newer,
-    recv_tcp_message,
     send_tcp_message,
+    set_exclusive_addr,
     unpack_mouse_packet,
 )
 
 logger = logging.getLogger(__name__)
+
+_CLOSED_SOCKET_ERRNOS = {errno.EBADF, 10038}  # EBADF / WSAENOTSOCK
 
 
 @dataclass
@@ -104,12 +109,12 @@ def discover_servers(discovery_port: int = DISCOVERY_PORT, timeout: float = 2.0)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    disable_udp_connreset(sock)
     sock.settimeout(0.3)
 
     ping = encode_discovery_packet(MessageType.DISCOVER_PING, {"client": "windows"})
     deadline = time.monotonic() + timeout
     try:
-        # Send twice to mitigate single-packet UDP broadcast loss on Wi-Fi
         for _ in range(2):
             try:
                 sock.sendto(ping, ("255.255.255.255", discovery_port))
@@ -127,7 +132,7 @@ def discover_servers(discovery_port: int = DISCOVERY_PORT, timeout: float = 2.0)
                 except socket.timeout:
                     continue
                 except OSError:
-                    break
+                    continue
                 msg = decode_discovery_packet(data)
                 if not msg or msg.get("type") != MessageType.DISCOVER_PONG:
                     continue
@@ -157,6 +162,7 @@ class CrossFlowNetClient:
         cred_store: Optional[ClientCredentialStore] = None,
         on_status_changed: Optional[Callable[[str, str], None]] = None,
         on_pairing_needed: Optional[Callable[[str, str, int, str], None]] = None,
+        discover_fn: Optional[Callable[[int, float], list[DiscoveredServer]]] = None,
     ) -> None:
         self.settings = settings
         self.cred_store = cred_store or ClientCredentialStore()
@@ -169,6 +175,7 @@ class CrossFlowNetClient:
 
         self.on_status_changed = on_status_changed
         self.on_pairing_needed = on_pairing_needed
+        self._discover_fn = discover_fn or discover_servers
 
         self._lock = threading.RLock()
         self._running = False
@@ -212,11 +219,11 @@ class CrossFlowNetClient:
         if self._udp_sock is not None:
             return self._udp_port
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        set_exclusive_addr(sock)
+        disable_udp_connreset(sock)
         try:
             sock.bind(("0.0.0.0", self.settings.mouse_port or MOUSE_UDP_PORT))
         except OSError:
-            # Fallback to ephemeral port (e.g. when server and client run on same host)
             sock.bind(("0.0.0.0", 0))
         sock.settimeout(0.5)
         self._udp_sock = sock
@@ -282,7 +289,8 @@ class CrossFlowNetClient:
         try:
             sock.connect((server_ip.strip(), int(control_port)))
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            challenge = recv_tcp_message(sock)
+            reader = TcpMessageReader(sock)
+            challenge = reader.recv_message()
             if not challenge or challenge.get("type") != MessageType.AUTH_CHALLENGE:
                 return False, "서버 핸드셰이크 응답이 올바르지 않습니다."
 
@@ -300,7 +308,7 @@ class CrossFlowNetClient:
                     "dpi_scale": dpi,
                 },
             )
-            resp = recv_tcp_message(sock)
+            resp = reader.recv_message()
             if not resp or resp.get("type") != MessageType.PAIR_RESPONSE:
                 return False, "서버로부터 페어링 응답을 받지 못했습니다."
 
@@ -335,6 +343,12 @@ class CrossFlowNetClient:
                 send_tcp_message(sock, msg_type, payload)
                 return True
             except Exception:
+                # Close socket on partial/failed write so stream never desyncs (#7)
+                self._connected = False
+                try:
+                    sock.close()
+                except Exception:
+                    pass
                 return False
 
     def _close_tcp(self) -> None:
@@ -355,24 +369,54 @@ class CrossFlowNetClient:
                 {"text": text, "origin_id": self.settings.device_id, "timestamp": time.time()},
             )
 
+    def rediscover_paired_server(self, timeout: float = 1.8) -> Optional[DiscoveredServer]:
+        """Re-scan LAN and update server IP ONLY if discovered server matches saved server_id (#8)."""
+        cred = self.cred_store.get()
+        if not cred.server_id:
+            return None
+        servers = self._discover_fn(self.settings.discovery_port, timeout)
+        matched = next((s for s in servers if s.server_id == cred.server_id), None)
+        if matched is None:
+            return None
+        with self._lock:
+            self._target_ip = matched.ip
+            self._target_port = matched.control_port
+        if cred.server_ip != matched.ip or cred.control_port != matched.control_port:
+            cred.server_ip = matched.ip
+            cred.control_port = matched.control_port
+            cred.server_name = matched.server_name or cred.server_name
+            self.cred_store.save(cred)
+            logger.info("Updated paired server IP via LAN discovery: %s:%d", matched.ip, matched.control_port)
+        return matched
+
     def _connection_supervisor(self) -> None:
         backoff = RECONNECT_BASE_DELAY_SEC
+        consecutive_failures = 0
+
         while self._running:
             cred = self.cred_store.get()
             target_ip = self._target_ip or cred.server_ip
             target_port = self._target_port or cred.control_port or CONTROL_PORT
 
-            # Auto-discover server if we have a PSK or no IP yet
             if not target_ip:
                 self._set_status("searching", "LAN에서 CrossFlow 서버 자동 탐색 중...")
-                servers = discover_servers(self.settings.discovery_port, timeout=1.8)
+                servers = self._discover_fn(self.settings.discovery_port, 1.8)
                 if servers:
-                    # Prefer matching server_id if already paired
-                    chosen = next((s for s in servers if cred.server_id and s.server_id == cred.server_id), servers[0])
-                    target_ip = chosen.ip
-                    target_port = chosen.control_port
-                    self._target_ip = target_ip
-                    self._target_port = target_port
+                    if cred.server_id:
+                        chosen = next((s for s in servers if s.server_id == cred.server_id), None)
+                    else:
+                        chosen = servers[0]
+                    if chosen is not None:
+                        target_ip = chosen.ip
+                        target_port = chosen.control_port
+                        self._target_ip = target_ip
+                        self._target_port = target_port
+                    else:
+                        self._set_status("disconnected", "페어링된 서버를 찾지 못했습니다. (재탐색 중)")
+                        self._wake_event.wait(timeout=backoff)
+                        self._wake_event.clear()
+                        backoff = min(backoff * 1.5, RECONNECT_MAX_DELAY_SEC)
+                        continue
                 else:
                     self._set_status("disconnected", "서버를 찾지 못했습니다. (자동 재탐색 중)")
                     self._wake_event.wait(timeout=backoff)
@@ -384,7 +428,12 @@ class CrossFlowNetClient:
                 self._set_status("pairing_required", f"서버 발견 ({target_ip}) - 6자리 PIN 페어링 필요")
                 if self.on_pairing_needed:
                     try:
-                        self.on_pairing_needed(target_ip, cred.server_name or target_ip, target_port, "최초 기기 등록이 필요합니다.")
+                        self.on_pairing_needed(
+                            target_ip,
+                            cred.server_name or target_ip,
+                            target_port,
+                            "최초 기기 등록이 필요합니다.",
+                        )
                     except Exception:
                         pass
                 self._wake_event.wait(timeout=5.0)
@@ -400,7 +449,9 @@ class CrossFlowNetClient:
 
             if ok:
                 backoff = RECONNECT_BASE_DELAY_SEC
+                consecutive_failures = 0
             elif need_pair:
+                consecutive_failures = 0
                 self._set_status("pairing_required", reason)
                 if self.on_pairing_needed:
                     try:
@@ -411,6 +462,16 @@ class CrossFlowNetClient:
                 self._wake_event.clear()
                 continue
             else:
+                consecutive_failures += 1
+                # If connection fails repeatedly, server IP may have changed -> re-discover by server_id (#8)
+                if consecutive_failures >= 2 and cred.server_id:
+                    self._set_status("searching", "서버 IP 변경 확인을 위해 LAN 재탐색 중...")
+                    matched = self.rediscover_paired_server(timeout=1.5)
+                    if matched is not None:
+                        consecutive_failures = 0
+                        backoff = RECONNECT_BASE_DELAY_SEC
+                        continue
+
                 self._set_status("reconnecting", f"{reason} ({backoff:.0f}초 후 재연결)")
                 self._wake_event.wait(timeout=backoff)
                 self._wake_event.clear()
@@ -428,8 +489,9 @@ class CrossFlowNetClient:
         try:
             sock.connect((server_ip, int(control_port)))
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            reader = TcpMessageReader(sock)
 
-            challenge = recv_tcp_message(sock)
+            challenge = reader.recv_message()
             if not challenge or challenge.get("type") != MessageType.AUTH_CHALLENGE:
                 return False, False, "서버 핸드셰이크 실패"
 
@@ -454,7 +516,7 @@ class CrossFlowNetClient:
                 },
             )
 
-            auth_res = recv_tcp_message(sock)
+            auth_res = reader.recv_message()
             if not auth_res or auth_res.get("type") != MessageType.AUTH_RESULT:
                 return False, False, "인증 응답 수신 실패"
 
@@ -480,7 +542,7 @@ class CrossFlowNetClient:
             try:
                 while self._running and self._connected:
                     try:
-                        msg = recv_tcp_message(sock)
+                        msg = reader.recv_message()
                     except socket.timeout:
                         if time.monotonic() - self._last_pong_ts > max(2.5, self.settings.heartbeat_timeout_sec * 1.5):
                             return True, False, "서버 하트비트 응답 없음"
@@ -525,7 +587,13 @@ class CrossFlowNetClient:
             self.injector.leave_screen()
             self._set_status("connected", "연결됨 (대기)")
         elif mtype == MessageType.RELEASE_ALL_KEYS:
-            self.injector.release_all_keys()
+            self.injector.release_all_inputs()
+        elif mtype == MessageType.MOUSE_BUTTON:
+            try:
+                btn = MouseButton(int(payload.get("button", 0)))
+            except ValueError:
+                return
+            self.injector.inject_mouse_button(btn, bool(payload.get("is_down", False)))
         elif mtype == MessageType.KEY_EVENT:
             self.injector.inject_key(
                 vk_code=int(payload.get("vk_code", 0)),
@@ -539,17 +607,26 @@ class CrossFlowNetClient:
                 self.clipboard.apply_remote_text(text)
 
     def _udp_mouse_loop(self) -> None:
+        consecutive_errors = 0
         while self._running:
             sock = self._udp_sock
             if sock is None:
                 time.sleep(0.1)
                 continue
             try:
-                data, _addr = sock.recvfrom(64)
+                # 2048B buffer avoids WSAEMSGSIZE (10040) on unexpected large datagrams (#3)
+                data, _addr = sock.recvfrom(2048)
+                consecutive_errors = 0
             except socket.timeout:
                 continue
-            except OSError:
-                break
+            except OSError as exc:
+                if not self._running or sock.fileno() == -1 or exc.errno in _CLOSED_SOCKET_ERRNOS:
+                    break
+                consecutive_errors += 1
+                logger.warning("Client UDP mouse recvfrom transient error: %s", exc)
+                if consecutive_errors >= 3:
+                    time.sleep(0.05)
+                continue
 
             if not self._connected or len(data) != MOUSE_PACKET_SIZE:
                 continue

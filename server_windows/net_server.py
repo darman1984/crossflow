@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import socket
 import threading
@@ -29,14 +30,18 @@ from shared.protocol import (
     MessageType,
     MouseButton,
     MouseEventType,
+    TcpMessageReader,
     decode_discovery_packet,
+    disable_udp_connreset,
     encode_discovery_packet,
     pack_mouse_packet,
-    recv_tcp_message,
     send_tcp_message,
+    set_exclusive_addr,
 )
 
 logger = logging.getLogger(__name__)
+
+_CLOSED_SOCKET_ERRNOS = {errno.EBADF, 10038}  # EBADF / WSAENOTSOCK
 
 
 class VirtualTargetBridge(Protocol):
@@ -67,13 +72,23 @@ class ClientSession:
     last_heartbeat: float = field(default_factory=time.monotonic)
     send_lock: threading.Lock = field(default_factory=threading.Lock)
     mouse_seq: int = 0
+    closed: bool = False
+    timeout_notified: bool = False
 
     def send_tcp(self, msg_type: MessageType | str, payload: Optional[dict[str, Any]] = None) -> bool:
         with self.send_lock:
+            if self.closed:
+                return False
             try:
                 send_tcp_message(self.sock, msg_type, payload)
                 return True
             except Exception:
+                # Close socket on partial/failed write so stream framing never desyncs (#7)
+                self.closed = True
+                try:
+                    self.sock.close()
+                except Exception:
+                    pass
                 return False
 
 
@@ -122,6 +137,13 @@ class CrossFlowNetServer:
         with self._lock:
             self._active_target_id = device_id
 
+    def clear_active_target_if(self, device_id: str) -> bool:
+        with self._lock:
+            if self._active_target_id == device_id:
+                self._active_target_id = None
+                return True
+            return False
+
     def register_virtual_target(self, bridge: VirtualTargetBridge) -> None:
         with self._lock:
             self._virtual_targets[bridge.device_id] = bridge
@@ -136,8 +158,8 @@ class CrossFlowNetServer:
         with self._lock:
             ids = {
                 did
-                for did in self._sessions.keys()
-                if not self.device_store.is_blocked(did)
+                for did, sess in self._sessions.items()
+                if not sess.closed and not self.device_store.is_blocked(did)
             }
             for did, bridge in self._virtual_targets.items():
                 if bridge.is_connected and not self.device_store.is_blocked(did):
@@ -154,11 +176,16 @@ class CrossFlowNetServer:
 
         # UDP mouse sender socket (port 45102)
         self._udp_mouse_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._udp_mouse_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        set_exclusive_addr(self._udp_mouse_sock)
+        disable_udp_connreset(self._udp_mouse_sock)
         try:
             self._udp_mouse_sock.bind(("0.0.0.0", self.settings.mouse_port or MOUSE_UDP_PORT))
         except OSError as exc:
-            logger.warning("Could not bind UDP mouse port %d (%s); using ephemeral sender port", self.settings.mouse_port, exc)
+            logger.warning(
+                "Could not bind UDP mouse port %d (%s); using ephemeral sender port",
+                self.settings.mouse_port,
+                exc,
+            )
 
         t_disc = threading.Thread(target=self._discovery_loop, name="CrossFlow-Discovery", daemon=True)
         t_tcp = threading.Thread(target=self._tcp_accept_loop, name="CrossFlow-TCPAccept", daemon=True)
@@ -188,27 +215,46 @@ class CrossFlowNetServer:
         with self._lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
+            self._active_target_id = None
         for sess in sessions:
             try:
+                sess.send_tcp(MessageType.RELEASE_ALL_KEYS, {})
                 sess.send_tcp(MessageType.PANIC_RELEASE, {"reason": "server_shutdown"})
                 sess.sock.close()
             except Exception:
                 pass
+        for t in list(self._threads):
+            if t.is_alive() and threading.current_thread() is not t:
+                t.join(timeout=1.5)
+        self._threads.clear()
+
+    def restart(self) -> None:
+        """Restart network listeners (e.g., when user updates ports in Settings GUI, #16)."""
+        self.stop()
+        self.start()
 
     def disconnect_device(self, device_id: str, reason: str = "disconnected_by_server") -> None:
         with self._lock:
-            sess = self._sessions.pop(device_id, None)
-            was_active = self._active_target_id == device_id
-            if was_active:
+            sess = self._sessions.get(device_id)
+            is_active = self._active_target_id == device_id
+
+        # Notify active client lost BEFORE removing session/active_target so release messages can be sent (#5, #9)
+        if is_active and self.on_active_client_lost:
+            self.on_active_client_lost(device_id, reason)
+
+        with self._lock:
+            if self._sessions.get(device_id) is sess:
+                self._sessions.pop(device_id, None)
+            if self._active_target_id == device_id:
                 self._active_target_id = None
+
         if sess is not None:
             try:
+                sess.send_tcp(MessageType.RELEASE_ALL_KEYS, {})
                 sess.send_tcp(MessageType.PANIC_RELEASE, {"reason": reason})
                 sess.sock.close()
             except Exception:
                 pass
-        if was_active and self.on_active_client_lost:
-            self.on_active_client_lost(device_id, reason)
         self._notify_clients_changed()
 
     # ------------------------------------------------------------------
@@ -218,7 +264,7 @@ class CrossFlowNetServer:
         with self._lock:
             sess = self._sessions.get(device_id)
             vbridge = self._virtual_targets.get(device_id)
-        if sess is not None:
+        if sess is not None and not sess.closed:
             ok = sess.send_tcp(
                 MessageType.ENTER_SCREEN,
                 {"edge": entry_edge, "norm_pos": round(float(norm_pos), 4)},
@@ -259,13 +305,24 @@ class CrossFlowNetServer:
             sess = self._sessions.get(target_id)
             vbridge = self._virtual_targets.get(target_id)
 
-        if sess is not None and self._udp_mouse_sock is not None:
-            sess.mouse_seq = (sess.mouse_seq + 1) & 0xFFFFFFFF
-            pkt = pack_mouse_packet(event_type, button, dx, dy, sess.mouse_seq, sess.session_tag)
-            try:
-                self._udp_mouse_sock.sendto(pkt, (sess.ip, sess.udp_port))
-            except Exception as exc:
-                logger.debug("UDP mouse send error to %s: %s", sess.ip, exc)
+        if sess is not None and not sess.closed:
+            # Deliver mouse button DOWN/UP reliably over TCP so releases are never lost (#4)
+            if event_type in (MouseEventType.BUTTON_DOWN, MouseEventType.BUTTON_UP):
+                sess.send_tcp(
+                    MessageType.MOUSE_BUTTON,
+                    {
+                        "button": int(button),
+                        "is_down": event_type == MouseEventType.BUTTON_DOWN,
+                    },
+                )
+                return
+            if self._udp_mouse_sock is not None:
+                sess.mouse_seq = (sess.mouse_seq + 1) & 0xFFFFFFFF
+                pkt = pack_mouse_packet(event_type, button, dx, dy, sess.mouse_seq, sess.session_tag)
+                try:
+                    self._udp_mouse_sock.sendto(pkt, (sess.ip, sess.udp_port))
+                except Exception as exc:
+                    logger.debug("UDP mouse send error to %s: %s", sess.ip, exc)
         elif vbridge is not None and vbridge.is_connected:
             vbridge.send_mouse(event_type, button, dx, dy)
 
@@ -277,7 +334,7 @@ class CrossFlowNetServer:
             sess = self._sessions.get(target_id)
             vbridge = self._virtual_targets.get(target_id)
 
-        if sess is not None:
+        if sess is not None and not sess.closed:
             sess.send_tcp(
                 MessageType.KEY_EVENT,
                 {
@@ -303,7 +360,7 @@ class CrossFlowNetServer:
             vbridges = list(self._virtual_targets.values())
 
         for sess in sessions:
-            if sess.device_id == exclude_device_id:
+            if sess.device_id == exclude_device_id or sess.closed:
                 continue
             sess.send_tcp(MessageType.CLIPBOARD_TEXT, payload)
 
@@ -329,7 +386,8 @@ class CrossFlowNetServer:
 
     def _discovery_loop(self) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        set_exclusive_addr(sock)
+        disable_udp_connreset(sock)
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             sock.bind(("0.0.0.0", self.settings.discovery_port or DISCOVERY_PORT))
@@ -340,13 +398,22 @@ class CrossFlowNetServer:
             sock.close()
             return
 
+        consecutive_errors = 0
         while self._running:
             try:
                 data, addr = sock.recvfrom(4096)
+                consecutive_errors = 0
             except socket.timeout:
                 continue
-            except OSError:
-                break
+            except OSError as exc:
+                # Only exit loop on shutdown or explicitly closed socket (#3)
+                if not self._running or sock.fileno() == -1 or exc.errno in _CLOSED_SOCKET_ERRNOS:
+                    break
+                consecutive_errors += 1
+                logger.warning("UDP discovery recvfrom transient error: %s", exc)
+                if consecutive_errors >= 3:
+                    time.sleep(0.05)
+                continue
 
             msg = decode_discovery_packet(data)
             if not msg or msg.get("type") != MessageType.DISCOVER_PING:
@@ -370,7 +437,7 @@ class CrossFlowNetServer:
 
     def _tcp_accept_loop(self) -> None:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        set_exclusive_addr(srv)
         try:
             srv.bind(("0.0.0.0", self.settings.control_port or CONTROL_PORT))
             srv.listen(16)
@@ -404,6 +471,7 @@ class CrossFlowNetServer:
 
     def _handle_client_connection(self, conn: socket.socket, client_ip: str) -> None:
         session: Optional[ClientSession] = None
+        reader = TcpMessageReader(conn)
         try:
             conn.settimeout(10.0)
             nonce = generate_nonce()
@@ -417,7 +485,7 @@ class CrossFlowNetServer:
                 },
             )
 
-            first = recv_tcp_message(conn)
+            first = reader.recv_message()
             if first is None:
                 return
 
@@ -429,7 +497,11 @@ class CrossFlowNetServer:
             elif mtype == MessageType.AUTH_RESPONSE:
                 session = self._process_auth_response(conn, client_ip, nonce, payload)
             else:
-                send_tcp_message(conn, MessageType.AUTH_RESULT, {"accepted": False, "reason": "예상치 못한 핸드셰이크 메시지"})
+                send_tcp_message(
+                    conn,
+                    MessageType.AUTH_RESULT,
+                    {"accepted": False, "reason": "예상치 못한 핸드셰이크 메시지"},
+                )
                 return
 
             if session is None:
@@ -439,17 +511,24 @@ class CrossFlowNetServer:
                 old = self._sessions.get(session.device_id)
                 self._sessions[session.device_id] = session
             if old is not None and old is not session:
+                old.closed = True
                 try:
                     old.sock.close()
                 except Exception:
                     pass
             self._notify_clients_changed()
-            logger.info("Client connected: %s (%s @ %s:%d)", session.device_name, session.device_id, client_ip, session.udp_port)
+            logger.info(
+                "Client connected: %s (%s @ %s:%d)",
+                session.device_name,
+                session.device_id,
+                client_ip,
+                session.udp_port,
+            )
 
             conn.settimeout(1.5)
-            while self._running:
+            while self._running and not session.closed:
                 try:
-                    msg = recv_tcp_message(conn)
+                    msg = reader.recv_message()
                 except socket.timeout:
                     continue
                 if msg is None:
@@ -459,15 +538,18 @@ class CrossFlowNetServer:
             logger.info("Client connection closed (%s): %s", client_ip, exc)
         finally:
             if session is not None:
-                was_active = False
+                session.closed = True
+                is_active = False
+                with self._lock:
+                    if self._sessions.get(session.device_id) is session:
+                        is_active = self._active_target_id == session.device_id
+                if is_active and self.on_active_client_lost:
+                    self.on_active_client_lost(session.device_id, "클라이언트 연결 종료")
                 with self._lock:
                     if self._sessions.get(session.device_id) is session:
                         del self._sessions[session.device_id]
                     if self._active_target_id == session.device_id:
                         self._active_target_id = None
-                        was_active = True
-                if was_active and self.on_active_client_lost:
-                    self.on_active_client_lost(session.device_id, "클라이언트 연결 종료")
                 self._notify_clients_changed()
             try:
                 conn.close()
@@ -612,6 +694,7 @@ class CrossFlowNetServer:
         mtype = msg.get("type")
         payload = msg.get("payload", {})
         session.last_heartbeat = time.monotonic()
+        session.timeout_notified = False
 
         if mtype == MessageType.HEARTBEAT:
             session.send_tcp(MessageType.HEARTBEAT_ACK, {"ts": payload.get("ts", time.time())})
@@ -640,28 +723,51 @@ class CrossFlowNetServer:
                 self.topology_store.ensure_device_node(updated)
                 self._notify_clients_changed()
 
+    def check_watchdog_once(self) -> None:
+        """Single watchdog evaluation step (inspects both TCP sessions and virtual targets, #1 & #5)."""
+        timeout = max(0.5, float(self.settings.heartbeat_timeout_sec or HEARTBEAT_TIMEOUT_SEC))
+        now = time.monotonic()
+        timed_out_active: Optional[str] = None
+        lost_virtual_active: Optional[str] = None
+        stale_ids: list[str] = []
+
+        with self._lock:
+            for did, sess in self._sessions.items():
+                elapsed = now - sess.last_heartbeat
+                if elapsed > timeout:
+                    if did == self._active_target_id and not sess.timeout_notified:
+                        sess.timeout_notified = True
+                        timed_out_active = did
+                    if elapsed > timeout * 2.5:
+                        stale_ids.append(did)
+
+            # Check active virtual target (e.g. Android ADB UHID bridge) (#1)
+            active_id = self._active_target_id
+            if active_id and active_id in self._virtual_targets:
+                vbridge = self._virtual_targets[active_id]
+                if not vbridge.is_connected:
+                    lost_virtual_active = active_id
+
+        # IMPORTANT (#5): Do NOT clear _active_target_id before callback so panic_release
+        # can send RELEASE_ALL_KEYS / PANIC_RELEASE to the timed-out client first!
+        if timed_out_active:
+            logger.warning("Active client %s heartbeat timeout (>%.1fs) -> Panic Switch!", timed_out_active, timeout)
+            if self.on_active_client_lost:
+                self.on_active_client_lost(timed_out_active, f"하트비트 응답 초과 ({timeout:.1f}초)")
+            else:
+                self.send_leave_and_release(timed_out_active, "heartbeat_timeout")
+
+        if lost_virtual_active:
+            logger.warning("Active virtual target %s disconnected -> Panic Switch!", lost_virtual_active)
+            if self.on_active_client_lost:
+                self.on_active_client_lost(lost_virtual_active, "Android ADB 연결 끊김")
+            else:
+                self.clear_active_target_if(lost_virtual_active)
+
+        for did in stale_ids:
+            self.disconnect_device(did, "heartbeat_timeout")
+
     def _watchdog_loop(self) -> None:
         while self._running:
             time.sleep(0.25)
-            timeout = max(1.0, float(self.settings.heartbeat_timeout_sec or HEARTBEAT_TIMEOUT_SEC))
-            now = time.monotonic()
-            timed_out_active: Optional[str] = None
-            stale_ids: list[str] = []
-
-            with self._lock:
-                for did, sess in self._sessions.items():
-                    elapsed = now - sess.last_heartbeat
-                    if elapsed > timeout:
-                        if did == self._active_target_id:
-                            timed_out_active = did
-                        if elapsed > timeout * 2.5:
-                            stale_ids.append(did)
-
-            if timed_out_active:
-                logger.warning("Active client %s heartbeat timeout (>%.1fs) -> Panic Switch!", timed_out_active, timeout)
-                self.set_active_target(None)
-                if self.on_active_client_lost:
-                    self.on_active_client_lost(timed_out_active, f"하트비트 응답 초과 ({timeout:.1f}초)")
-
-            for did in stale_ids:
-                self.disconnect_device(did, "heartbeat_timeout")
+            self.check_watchdog_once()

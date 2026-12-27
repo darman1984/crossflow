@@ -123,51 +123,19 @@ VK_TO_HID_MODIFIER: dict[int, int] = {
 }
 
 VK_TO_HID_USAGE: dict[int, int] = {
-    # Letters A-Z (0x41..0x5A -> 0x04..0x1D)
     **{0x41 + i: 0x04 + i for i in range(26)},
-    # Digits 1-9, 0
     0x31: 0x1E, 0x32: 0x1F, 0x33: 0x20, 0x34: 0x21, 0x35: 0x22,
     0x36: 0x23, 0x37: 0x24, 0x38: 0x25, 0x39: 0x26, 0x30: 0x27,
-    # Control & editing keys
-    0x0D: 0x28,  # Enter
-    0x1B: 0x29,  # Escape (Back on Android)
-    0x08: 0x2A,  # Backspace
-    0x09: 0x2B,  # Tab
-    0x20: 0x2C,  # Space
-    0xBD: 0x2D,  # - _
-    0xBB: 0x2E,  # = +
-    0xDB: 0x2F,  # [ {
-    0xDD: 0x30,  # ] }
-    0xDC: 0x31,  # \ |
-    0xBA: 0x33,  # ; :
-    0xDE: 0x34,  # ' "
-    0xC0: 0x35,  # ` ~
-    0xBC: 0x36,  # , <
-    0xBE: 0x37,  # . >
-    0xBF: 0x38,  # / ?
-    0x14: 0x39,  # Caps Lock
-    # Function keys F1-F12
+    0x0D: 0x28, 0x1B: 0x29, 0x08: 0x2A, 0x09: 0x2B, 0x20: 0x2C,
+    0xBD: 0x2D, 0xBB: 0x2E, 0xDB: 0x2F, 0xDD: 0x30, 0xDC: 0x31,
+    0xBA: 0x33, 0xDE: 0x34, 0xC0: 0x35, 0xBC: 0x36, 0xBE: 0x37,
+    0xBF: 0x38, 0x14: 0x39,
     **{0x70 + i: 0x3A + i for i in range(12)},
-    # Navigation
-    0x2C: 0x46,  # Print Screen
-    0x13: 0x48,  # Pause
-    0x2D: 0x49,  # Insert
-    0x24: 0x4A,  # Home
-    0x21: 0x4B,  # Page Up
-    0x2E: 0x4C,  # Delete
-    0x23: 0x4D,  # End
-    0x22: 0x4E,  # Page Down
-    0x27: 0x4F,  # Right Arrow
-    0x25: 0x50,  # Left Arrow
-    0x28: 0x51,  # Down Arrow
-    0x26: 0x52,  # Up Arrow
-    # Korean Hangul / Hanja keys (Android Lang1 / Lang2)
-    0x15: 0x90,  # VK_HANGUL -> Keyboard LANG1
-    0x19: 0x91,  # VK_HANJA  -> Keyboard LANG2
-    # Media keys
-    0xAD: 0x7F,  # Volume Mute
-    0xAF: 0x80,  # Volume Up
-    0xAE: 0x81,  # Volume Down
+    0x2C: 0x46, 0x13: 0x48, 0x2D: 0x49, 0x24: 0x4A, 0x21: 0x4B,
+    0x2E: 0x4C, 0x23: 0x4D, 0x22: 0x4E, 0x27: 0x4F, 0x25: 0x50,
+    0x28: 0x51, 0x26: 0x52,
+    0x15: 0x90, 0x19: 0x91,
+    0xAD: 0x7F, 0xAF: 0x80, 0xAE: 0x81,
 }
 
 
@@ -191,8 +159,8 @@ def pack_uhid_create2(
         BUS_VIRTUAL,
         vendor,
         product,
-        1,  # version
-        0,  # country
+        1,
+        0,
     )
     return header + rd_data
 
@@ -231,6 +199,11 @@ def pack_keyboard_hid_report(modifiers_mask: int, pressed_usages: list[int]) -> 
     return struct.pack("<BBB6B", REPORT_ID_KEYBOARD, modifiers_mask & 0xFF, 0, *keys)
 
 
+def encode_mksh_octal_line(frame: bytes) -> bytes:
+    """Encode raw bytes as mksh `print -n` octal escapes (zero subprocess fork per event, #19)."""
+    return ("".join(f"\\0{b:03o}" for b in frame) + "\n").encode("ascii")
+
+
 @dataclass
 class AdbDeviceInfo:
     serial: str
@@ -239,6 +212,7 @@ class AdbDeviceInfo:
     width: int = 1080
     height: int = 2340
     dpi_scale: float = 2.5
+    hardware_id: str = ""
 
 
 def _run_adb(adb_path: str, args: list[str], timeout: float = 8.0) -> tuple[int, str, str]:
@@ -280,6 +254,18 @@ def adb_connect_wireless(adb_path: str, host_port: str) -> tuple[bool, str]:
     return False, combined or "ADB 무선 연결 실패"
 
 
+def adb_get_device_serialno(adb_path: str, transport_serial: str) -> str:
+    """Query hardware-stable device ID (`ro.serialno` / `android_id`) independent of wireless port (#20)."""
+    for cmd in (["shell", "getprop", "ro.serialno"], ["shell", "settings", "get", "secure", "android_id"]):
+        rc, out, _ = _run_adb(adb_path, ["-s", transport_serial, *cmd], timeout=4.0)
+        cleaned = re.sub(r"[^A-Za-z0-9._-]", "", out.strip())
+        if rc == 0 and cleaned and cleaned.lower() not in ("unknown", "null", "none"):
+            return cleaned
+    # Fallback: strip ephemeral port from IP:PORT
+    host_only = transport_serial.split(":")[0] if ":" in transport_serial else transport_serial
+    return re.sub(r"[^A-Za-z0-9._-]", "_", host_only) or "android"
+
+
 def adb_query_display(adb_path: str, serial: str) -> tuple[int, int, float]:
     """Query Android screen resolution (`wm size`) and density (`wm density`)."""
     w, h, scale = 1080, 2340, 2.5
@@ -318,21 +304,32 @@ def adb_list_devices(adb_path: str = "adb") -> list[AdbDeviceInfo]:
                 model = token.split(":", 1)[1].replace("_", " ")
                 break
         w, h, scale = (1080, 2340, 2.5)
+        hw_id = ""
         if state == "device":
             w, h, scale = adb_query_display(adb_path, serial)
-        devices.append(AdbDeviceInfo(serial=serial, state=state, model=model, width=w, height=h, dpi_scale=scale))
+            hw_id = adb_get_device_serialno(adb_path, serial)
+        devices.append(
+            AdbDeviceInfo(
+                serial=serial,
+                state=state,
+                model=model,
+                width=w,
+                height=h,
+                dpi_scale=scale,
+                hardware_id=hw_id,
+            )
+        )
     return devices
 
 
 class AdbUhidBridge:
     """Implements VirtualTargetBridge for controlling an Android device via ADB + /dev/uhid.
 
-    Architecture:
-    - Spawns a persistent `adb -s <serial> shell -T` pipe that holds `/dev/uhid` open on fd 3.
-    - Streams base64-encoded single-frame `uhid_event` structs over stdin -> zero binary framing loss,
-      zero APK installation required on the Galaxy device.
-    - Tracks virtual cursor coordinates on the Android screen so pushing past the entry edge
-      returns control smoothly to the Windows main PC.
+    Improvements:
+    - Zero-fork `mksh` builtin `print -n` loop on Android (falls back to `base64 -d` if unsupported) (#19).
+    - Mouse move delta coalescing (~8ms) to keep wireless ADB latency crisp under high-DPI mice (#19).
+    - Dedicated process-exit watcher + `is_connected` notification so ADB crashes immediately
+      release remote mode even without mouse/keyboard input (#1).
     """
 
     def __init__(
@@ -345,6 +342,7 @@ class AdbUhidBridge:
         mouse_scale: float = 1.0,
         on_return_to_server: Optional[Callable[[str, str, float], None]] = None,
         on_disconnected: Optional[Callable[[str, str], None]] = None,
+        coalesce_interval_sec: float = 0.008,
     ) -> None:
         self.device_id = device_id
         self.serial = serial
@@ -354,17 +352,26 @@ class AdbUhidBridge:
         self.mouse_scale = max(0.2, float(mouse_scale))
         self.on_return_to_server = on_return_to_server
         self.on_disconnected = on_disconnected
+        self._coalesce_interval = max(0.0, float(coalesce_interval_sec))
 
         self._lock = threading.RLock()
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._connected = False
         self._uhid_active = False
+        self._uhid_encoding = "base64"  # "mksh_octal" (zero-fork) or "base64"
         self._active_screen = False
+        self._disconnect_notified = False
+        self._intentional_disconnect = False
 
         # HID state
         self._mouse_buttons = 0
         self._kbd_modifiers = 0
         self._pressed_usages: list[int] = []
+
+        # Mouse coalescing state (#19)
+        self._pending_dx = 0
+        self._pending_dy = 0
+        self._last_move_flush = 0.0
 
         # Virtual cursor tracking for return-edge detection
         self._entry_edge = "right"
@@ -374,33 +381,59 @@ class AdbUhidBridge:
 
     @property
     def is_connected(self) -> bool:
+        proc_dead = False
         with self._lock:
             if not self._connected:
                 return False
             if self._proc is not None and self._proc.poll() is not None:
-                self._connected = False
-                self._uhid_active = False
-                return False
-            return True
+                proc_dead = True
+        if proc_dead:
+            self._handle_broken_pipe("Android ADB 프로세스 종료 감지")
+            return False
+        return True
+
+    def _start_proc_watcher(self, proc: subprocess.Popen[bytes]) -> None:
+        """Wait for subprocess termination in background and trigger on_disconnected immediately (#1)."""
+        def _watcher() -> None:
+            try:
+                proc.wait()
+            except Exception:
+                pass
+            with self._lock:
+                still_mine = self._proc is proc
+                intentional = self._intentional_disconnect
+            if still_mine and not intentional:
+                self._handle_broken_pipe("Android ADB 프로세스 종료")
+
+        threading.Thread(target=_watcher, name=f"CrossFlow-ADBWatch-{self.device_id}", daemon=True).start()
 
     def connect(self) -> tuple[bool, str]:
         """Connect to Android over ADB and register the /dev/uhid composite HID device."""
         with self._lock:
             self.disconnect()
+            self._disconnect_notified = False
+            self._intentional_disconnect = False
 
-            # Refresh real screen dimensions if reachable
             w, h, _ = adb_query_display(self.adb_path, self.serial)
             self.screen_width = w
             self.screen_height = h
 
-            # Persistent shell script holding /dev/uhid open on fd 3; each stdin line is base64 uhid_event
+            # Prefer zero-fork mksh builtin `print -n` (verified inline); fallback to base64 -d (#19)
             shell_cmd = (
                 "exec 3<>/dev/uhid 2>/dev/null || { echo UHID_DENIED; exit 11; }; "
-                "echo UHID_READY; "
+                "if [ \"$(print -n '\\0014\\0000' 2>/dev/null | wc -c)\" = \"2\" ]; then "
+                "echo UHID_READY_OCTAL; "
+                "while IFS= read -r line; do "
+                "[ -z \"$line\" ] && continue; "
+                "print -n -- \"$line\" >&3; "
+                "done; "
+                "else "
+                "echo UHID_READY_B64; "
                 "while IFS= read -r line; do "
                 "[ -z \"$line\" ] && continue; "
                 "printf '%s' \"$line\" | base64 -d >&3; "
-                "done"
+                "done; "
+                "fi"
             )
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             try:
@@ -414,7 +447,6 @@ class AdbUhidBridge:
             except Exception as exc:
                 return False, f"ADB 프로세스 실행 실패: {exc}"
 
-            # Wait briefly for UHID_READY / UHID_DENIED handshake line
             ready_line = ""
             if proc.stdout is not None:
                 read_done = threading.Event()
@@ -433,16 +465,23 @@ class AdbUhidBridge:
                 if read_done.wait(timeout=3.0) and holder:
                     ready_line = holder[0]
 
-            if ready_line == "UHID_READY":
+            if ready_line in ("UHID_READY_OCTAL", "UHID_READY_B64"):
                 self._proc = proc
                 self._connected = True
                 self._uhid_active = True
-                # Register composite Mouse + Keyboard HID descriptor
+                self._uhid_encoding = "mksh_octal" if ready_line == "UHID_READY_OCTAL" else "base64"
+                self._start_proc_watcher(proc)
                 self._write_uhid_frame(pack_uhid_create2())
-                logger.info("Android UHID bridge ready on %s (%dx%d)", self.serial, self.screen_width, self.screen_height)
-                return True, f"Android UHID 가상 마우스/키보드 연결 완료 ({self.screen_width}x{self.screen_height})"
+                mode_label = "zero-fork mksh" if self._uhid_encoding == "mksh_octal" else "base64"
+                logger.info(
+                    "Android UHID bridge ready on %s (%dx%d, %s)",
+                    self.serial,
+                    self.screen_width,
+                    self.screen_height,
+                    mode_label,
+                )
+                return True, f"Android UHID 가상 마우스/키보드 연결 완료 ({self.screen_width}x{self.screen_height}, {mode_label})"
 
-            # Clean up failed UHID shell and fall back to standard ADB shell verification
             try:
                 proc.terminate()
             except Exception:
@@ -450,16 +489,17 @@ class AdbUhidBridge:
 
             rc, out, err = _run_adb(self.adb_path, ["-s", self.serial, "get-state"], timeout=4.0)
             if rc == 0 and "device" in out:
-                # Start fallback persistent shell (input keyevent / tap)
-                self._proc = subprocess.Popen(
+                fallback_proc = subprocess.Popen(
                     [self.adb_path, "-s", self.serial, "shell", "-T"],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     creationflags=creationflags,
                 )
+                self._proc = fallback_proc
                 self._connected = True
                 self._uhid_active = False
+                self._start_proc_watcher(fallback_proc)
                 return (
                     True,
                     "ADB 연결됨 (/dev/uhid 권한 제한으로 호환 input 모드로 동작합니다. Android 11+ 무선 디버깅 권장)",
@@ -469,21 +509,30 @@ class AdbUhidBridge:
 
     def disconnect(self) -> None:
         with self._lock:
+            self._intentional_disconnect = True
             self._active_screen = False
             proc = self._proc
             was_uhid = self._uhid_active
+            encoding = self._uhid_encoding
             self._proc = None
             self._connected = False
             self._uhid_active = False
             self._mouse_buttons = 0
             self._kbd_modifiers = 0
             self._pressed_usages.clear()
+            self._pending_dx = 0
+            self._pending_dy = 0
 
         if proc is not None:
             try:
                 if was_uhid and proc.stdin and proc.poll() is None:
-                    b64 = base64.b64encode(pack_uhid_destroy()).decode("ascii") + "\n"
-                    proc.stdin.write(b64.encode("ascii"))
+                    frame = pack_uhid_destroy()
+                    line = (
+                        encode_mksh_octal_line(frame)
+                        if encoding == "mksh_octal"
+                        else (base64.b64encode(frame) + b"\n")
+                    )
+                    proc.stdin.write(line)
                     proc.stdin.flush()
             except Exception:
                 pass
@@ -499,28 +548,55 @@ class AdbUhidBridge:
     def _write_uhid_frame(self, frame: bytes) -> bool:
         proc = self._proc
         if proc is None or proc.stdin is None or proc.poll() is not None:
-            self._handle_broken_pipe()
+            self._handle_broken_pipe("Android ADB 파이프 종료")
             return False
         try:
-            line = base64.b64encode(frame) + b"\n"
+            if self._uhid_encoding == "mksh_octal":
+                line = encode_mksh_octal_line(frame)
+            else:
+                line = base64.b64encode(frame) + b"\n"
             proc.stdin.write(line)
             proc.stdin.flush()
             return True
         except Exception:
-            self._handle_broken_pipe()
+            self._handle_broken_pipe("Android ADB 파이프 쓰기 실패")
             return False
 
-    def _handle_broken_pipe(self) -> None:
-        was_connected = self._connected
-        self._connected = False
-        self._uhid_active = False
-        self._active_screen = False
-        if was_connected and self.on_disconnected:
+    def _handle_broken_pipe(self, reason: str = "Android ADB 연결 끊김") -> None:
+        should_notify = False
+        with self._lock:
+            if self._connected or not self._disconnect_notified:
+                should_notify = not self._disconnect_notified and not self._intentional_disconnect
+                self._disconnect_notified = True
+            self._connected = False
+            self._uhid_active = False
+            self._active_screen = False
+            self._pending_dx = 0
+            self._pending_dy = 0
+
+        if should_notify and self.on_disconnected:
             threading.Thread(
                 target=self.on_disconnected,
-                args=(self.device_id, "Android ADB 연결 끊김"),
+                args=(self.device_id, reason),
                 daemon=True,
             ).start()
+
+    def _flush_pending_move_locked(self) -> None:
+        if self._pending_dx == 0 and self._pending_dy == 0:
+            return
+        rem_x, rem_y = self._pending_dx, self._pending_dy
+        self._pending_dx = 0
+        self._pending_dy = 0
+        self._last_move_flush = time.monotonic()
+        if not self._uhid_active:
+            return
+        while rem_x != 0 or rem_y != 0:
+            step_x = max(-127, min(127, rem_x))
+            step_y = max(-127, min(127, rem_y))
+            if not self._write_uhid_frame(pack_uhid_input2(pack_mouse_hid_report(self._mouse_buttons, step_x, step_y))):
+                break
+            rem_x -= step_x
+            rem_y -= step_y
 
     # ------------------------------------------------------------------
     # VirtualTargetBridge implementation
@@ -538,15 +614,18 @@ class AdbUhidBridge:
                 self._vx, self._vy = norm * self.screen_width, inset
             else:
                 self._vx, self._vy = norm * self.screen_width, self.screen_height - inset
+            self._pending_dx = 0
+            self._pending_dy = 0
             self._active_screen = True
 
-            # Wake Android cursor subtly on enter so pointer becomes immediately visible
             if self._uhid_active:
                 self._write_uhid_frame(pack_uhid_input2(pack_mouse_hid_report(0, 1, 0)))
 
     def on_leave_screen(self) -> None:
         with self._lock:
             self._active_screen = False
+            self._pending_dx = 0
+            self._pending_dy = 0
         self.release_all_keys()
 
     def send_mouse(self, event_type: MouseEventType, button: MouseButton, dx: int, dy: int) -> None:
@@ -560,7 +639,6 @@ class AdbUhidBridge:
                 self._vx += sdx
                 self._vy += sdy
 
-                # Check return edge back to Windows server
                 ov = self._return_overshoot_px
                 returned_edge: Optional[str] = None
                 norm = 0.5
@@ -579,6 +657,8 @@ class AdbUhidBridge:
 
                 if returned_edge is not None:
                     self._active_screen = False
+                    self._pending_dx = 0
+                    self._pending_dy = 0
                     self.release_all_keys()
                     norm = min(max(norm, 0.0), 1.0)
                     if self.on_return_to_server:
@@ -593,17 +673,20 @@ class AdbUhidBridge:
                 self._vy = min(max(self._vy, 0.0), float(self.screen_height))
 
                 if self._uhid_active:
-                    # Split deltas > 127 into sequential HID reports so rapid swipes never clip
-                    rem_x, rem_y = sdx, sdy
-                    while rem_x != 0 or rem_y != 0:
-                        step_x = max(-127, min(127, rem_x))
-                        step_y = max(-127, min(127, rem_y))
-                        self._write_uhid_frame(
-                            pack_uhid_input2(pack_mouse_hid_report(self._mouse_buttons, step_x, step_y))
-                        )
-                        rem_x -= step_x
-                        rem_y -= step_y
+                    self._pending_dx += sdx
+                    self._pending_dy += sdy
+                    now = time.monotonic()
+                    if (
+                        self._coalesce_interval <= 0.0
+                        or (now - self._last_move_flush) >= self._coalesce_interval
+                        or abs(self._pending_dx) >= 120
+                        or abs(self._pending_dy) >= 120
+                    ):
+                        self._flush_pending_move_locked()
                 return
+
+            # Flush any pending mouse movement before button/wheel events so click lands at exact spot
+            self._flush_pending_move_locked()
 
             if event_type in (MouseEventType.BUTTON_DOWN, MouseEventType.BUTTON_UP):
                 bit = {
@@ -627,7 +710,7 @@ class AdbUhidBridge:
                 elif event_type == MouseEventType.BUTTON_DOWN and button == MouseButton.LEFT:
                     self._send_fallback_shell(f"input tap {int(self._vx)} {int(self._vy)}")
                 elif event_type == MouseEventType.BUTTON_DOWN and button == MouseButton.RIGHT:
-                    self._send_fallback_shell("input keyevent 4")  # KEYCODE_BACK
+                    self._send_fallback_shell("input keyevent 4")
                 return
 
             if event_type == MouseEventType.WHEEL:
@@ -649,6 +732,7 @@ class AdbUhidBridge:
         with self._lock:
             if not self._connected or not self._active_screen:
                 return
+            self._flush_pending_move_locked()
 
             mod_bit = VK_TO_HID_MODIFIER.get(vk_code)
             if mod_bit is not None:
@@ -678,13 +762,12 @@ class AdbUhidBridge:
                     pack_uhid_input2(pack_keyboard_hid_report(self._kbd_modifiers, self._pressed_usages))
                 )
             elif is_down:
-                # Minimal fallback mapping for non-UHID devices
                 if vk_code == 0x1B:
-                    self._send_fallback_shell("input keyevent 4")   # BACK
+                    self._send_fallback_shell("input keyevent 4")
                 elif vk_code == 0x0D:
-                    self._send_fallback_shell("input keyevent 66")  # ENTER
+                    self._send_fallback_shell("input keyevent 66")
                 elif vk_code == 0x08:
-                    self._send_fallback_shell("input keyevent 67")  # DEL
+                    self._send_fallback_shell("input keyevent 67")
 
     def release_all_keys(self) -> None:
         with self._lock:
@@ -697,10 +780,9 @@ class AdbUhidBridge:
                 self._write_uhid_frame(pack_uhid_input2(pack_keyboard_hid_report(0, [])))
 
     def send_clipboard(self, text: str) -> None:
-        """Push text to Android clipboard using `cmd clipboard` (Android 12+)."""
+        """Push text (PC -> Android one-way) using `cmd clipboard set` (Android 12+)."""
         if not self.is_connected or not text:
             return
-        # Limit length for safe shell argument invocation
         trimmed = text[:8192]
         quoted = shlex.quote(trimmed)
         threading.Thread(
@@ -718,4 +800,4 @@ class AdbUhidBridge:
             proc.stdin.write((cmd + "\n").encode("utf-8"))
             proc.stdin.flush()
         except Exception:
-            self._handle_broken_pipe()
+            self._handle_broken_pipe("Android ADB fallback 파이프 오류")

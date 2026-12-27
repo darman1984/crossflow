@@ -19,10 +19,16 @@ CF_UNICODETEXT = 13
 GMEM_MOVEABLE = 0x0002
 
 
-def read_clipboard_text() -> Optional[str]:
-    """Read UTF-16 text from the Windows clipboard safely."""
+def try_read_clipboard_text() -> tuple[bool, Optional[str]]:
+    """Read UTF-16 text from Windows clipboard.
+
+    Returns:
+      (True, text)  - read succeeded and text was present
+      (True, None)  - clipboard accessible, but does not contain Unicode text
+      (False, None) - clipboard temporarily locked/busy (caller should retry)
+    """
     if sys.platform != "win32":
-        return None
+        return True, None
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
 
@@ -32,25 +38,31 @@ def read_clipboard_text() -> Optional[str]:
     kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
 
     if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
-        return None
+        return True, None
     if not user32.OpenClipboard(None):
-        return None
+        return False, None
     try:
         handle = user32.GetClipboardData(CF_UNICODETEXT)
         if not handle:
-            return None
+            return False, None
         ptr = kernel32.GlobalLock(handle)
         if not ptr:
-            return None
+            return False, None
         try:
             text = ctypes.wstring_at(ptr)
-            return text
+            return True, text
         finally:
             kernel32.GlobalUnlock(handle)
     except Exception:
-        return None
+        return False, None
     finally:
         user32.CloseClipboard()
+
+
+def read_clipboard_text() -> Optional[str]:
+    """Convenience wrapper returning clipboard text or None."""
+    _ok, text = try_read_clipboard_text()
+    return text
 
 
 def write_clipboard_text(text: str) -> bool:
@@ -109,7 +121,12 @@ def _text_digest(text: str) -> str:
 
 
 class ClipboardSyncManager:
-    """Watches local clipboard sequence changes and applies remote clipboard updates without echo."""
+    """Watches local clipboard sequence changes and applies remote clipboard updates without echo.
+
+    Resilient against transient clipboard locks (#10):
+    - `_last_seq` is updated only AFTER a read succeeds (retries on next tick if busy).
+    - `_last_digest` is updated only AFTER a remote write succeeds.
+    """
 
     def __init__(
         self,
@@ -117,11 +134,17 @@ class ClipboardSyncManager:
         enabled: bool = True,
         max_bytes: int = MAX_CLIPBOARD_BYTES,
         poll_interval_sec: float = 0.15,
+        read_fn: Optional[Callable[[], tuple[bool, Optional[str]]]] = None,
+        write_fn: Optional[Callable[[str], bool]] = None,
+        seq_fn: Optional[Callable[[], int]] = None,
     ) -> None:
         self._on_local_change = on_local_change
         self.enabled = enabled
         self.max_bytes = max_bytes
         self._poll_interval = poll_interval_sec
+        self._read_fn = read_fn or try_read_clipboard_text
+        self._write_fn = write_fn or write_clipboard_text
+        self._seq_fn = seq_fn or self._default_seq_fn
 
         self._lock = threading.Lock()
         self._running = False
@@ -129,14 +152,20 @@ class ClipboardSyncManager:
         self._last_seq: int = -1
         self._last_digest: str = ""
 
+    @staticmethod
+    def _default_seq_fn() -> int:
+        if sys.platform != "win32":
+            return 0
+        return int(ctypes.windll.user32.GetClipboardSequenceNumber())
+
     def start(self) -> None:
         if self._running or sys.platform != "win32":
             return
         self._running = True
         try:
-            self._last_seq = int(ctypes.windll.user32.GetClipboardSequenceNumber())
-            current = read_clipboard_text()
-            if current is not None:
+            self._last_seq = self._seq_fn()
+            ok, current = self._read_fn()
+            if ok and current is not None:
                 self._last_digest = _text_digest(current)
         except Exception:
             self._last_seq = 0
@@ -159,40 +188,54 @@ class ClipboardSyncManager:
         with self._lock:
             if digest == self._last_digest:
                 return True
+            ok = self._write_fn(text)
+            if not ok:
+                # Do NOT advance _last_digest on failure so retries succeed (#10)
+                return False
             self._last_digest = digest
-            ok = write_clipboard_text(text)
-            if ok and sys.platform == "win32":
-                try:
-                    self._last_seq = int(ctypes.windll.user32.GetClipboardSequenceNumber())
-                except Exception:
-                    pass
-            return ok
-
-    def _poll_loop(self) -> None:
-        user32 = ctypes.windll.user32
-        while self._running:
-            time.sleep(self._poll_interval)
-            if not self.enabled:
-                continue
             try:
-                seq = int(user32.GetClipboardSequenceNumber())
+                self._last_seq = self._seq_fn()
             except Exception:
-                continue
-            with self._lock:
-                if seq == self._last_seq:
-                    continue
-                self._last_seq = seq
-                text = read_clipboard_text()
-                if not text:
-                    continue
-                if len(text.encode("utf-8", errors="replace")) > self.max_bytes:
-                    continue
-                digest = _text_digest(text)
-                if digest == self._last_digest:
-                    continue
-                self._last_digest = digest
+                pass
+            return True
 
+    def poll_once(self) -> bool:
+        """Execute a single clipboard poll step. Returns True if local change was broadcast."""
+        if not self.enabled:
+            return False
+        try:
+            seq = self._seq_fn()
+        except Exception:
+            return False
+
+        text_to_emit: Optional[str] = None
+        with self._lock:
+            if seq == self._last_seq:
+                return False
+            ok, text = self._read_fn()
+            if not ok:
+                # Clipboard temporarily locked by another app; do NOT advance _last_seq (#10)
+                return False
+            self._last_seq = seq
+            if not text:
+                return False
+            if len(text.encode("utf-8", errors="replace")) > self.max_bytes:
+                return False
+            digest = _text_digest(text)
+            if digest == self._last_digest:
+                return False
+            self._last_digest = digest
+            text_to_emit = text
+
+        if text_to_emit is not None:
             try:
-                self._on_local_change(text)
+                self._on_local_change(text_to_emit)
+                return True
             except Exception as exc:
                 logger.debug("Clipboard callback error: %s", exc)
+        return False
+
+    def _poll_loop(self) -> None:
+        while self._running:
+            time.sleep(self._poll_interval)
+            self.poll_once()
