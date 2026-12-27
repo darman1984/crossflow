@@ -196,7 +196,9 @@ class TestIssue1Regressions(unittest.TestCase):
         inj._bounds = (0, 0, 1920, 1080)
         inj._active = True
         inj._entry_edge = "left"
-        inj._get_cursor_pos = lambda: (2, 500)  # type: ignore[method-assign]
+        inj._cur_x = 2
+        inj._cur_y = 500
+        inj._entered_at = 0.0
         inj._send_input = lambda inp: injected.append((inp.type, inp.union.mi.dwFlags))  # type: ignore[method-assign]
 
         # Press left button while active

@@ -6,6 +6,7 @@ import ctypes
 import logging
 import sys
 import threading
+import time
 from ctypes import wintypes
 from typing import Optional
 
@@ -31,6 +32,8 @@ MOUSEEVENTF_XDOWN = 0x0080
 MOUSEEVENTF_XUP = 0x0100
 MOUSEEVENTF_WHEEL = 0x0800
 MOUSEEVENTF_HWHEEL = 0x01000
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+MOUSEEVENTF_ABSOLUTE = 0x8000
 
 XBUTTON1 = 0x0001
 XBUTTON2 = 0x0002
@@ -121,6 +124,9 @@ class WindowsInputInjector:
         self._pressed_keys: set[tuple[int, int, bool]] = set()
         self._pressed_buttons: set[MouseButton] = set()
         self._bounds = (0, 0, 1920, 1080)
+        self._cur_x: int = 960
+        self._cur_y: int = 540
+        self._entered_at: float = 0.0
         self.refresh_screen_bounds()
 
     @property
@@ -159,14 +165,45 @@ class WindowsInputInjector:
             return
         ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
 
-    def enter_screen(self, entry_edge: str, norm_pos: float) -> tuple[int, int]:
-        """Activate remote control on this client and warp cursor to the matching entry edge."""
+    def _move_cursor_absolute(self, x: int, y: int) -> None:
+        """Move cursor to exact virtual desktop pixel via SendInput ABSOLUTE|VIRTUALDESK.
+
+        Advantages over relative MOUSEEVENTF_MOVE and SetCursorPos:
+        - 1:1 native pixel speed (no Windows double pointer deceleration/acceleration).
+        - Always sets LLMHF_INJECTED so the target PC's own LowLevelInputHook ignores it.
+        """
+        min_x, min_y, width, height = self._bounds
+        cx = min(max(int(x), min_x), min_x + max(width - 1, 0))
+        cy = min(max(int(y), min_y), min_y + max(height - 1, 0))
+        self._cur_x = cx
+        self._cur_y = cy
+
+        abs_x = int(round((cx - min_x) * 65535.0 / max(width - 1, 1)))
+        abs_y = int(round((cy - min_y) * 65535.0 / max(height - 1, 1)))
+        inp = _INPUT(type=INPUT_MOUSE)
+        inp.union.mi = _MOUSEINPUT(
+            dx=abs_x,
+            dy=abs_y,
+            mouseData=0,
+            dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        )
+        self._send_input(inp)
+
+    def enter_screen(
+        self,
+        entry_edge: str,
+        norm_pos: float,
+        exact_pos: Optional[tuple[int, int]] = None,
+    ) -> tuple[int, int]:
+        """Activate remote control on this host and warp cursor via injected absolute SendInput."""
         with self._lock:
             min_x, min_y, width, height = self.refresh_screen_bounds()
             norm = min(max(float(norm_pos), 0.0), 1.0)
-            inset = 8
+            inset = 10
 
-            if entry_edge == "left":
+            if exact_pos is not None:
+                x, y = int(exact_pos[0]), int(exact_pos[1])
+            elif entry_edge == "left":
                 x = min_x + inset
                 y = min_y + int(norm * max(height - 1, 1))
             elif entry_edge == "right":
@@ -183,9 +220,10 @@ class WindowsInputInjector:
             y = min(max(y, min_y + 2), min_y + height - 3)
 
             self._entry_edge = entry_edge
+            self._entered_at = time.monotonic()
             self._active = True
-            self._set_cursor_pos(x, y)
-            logger.info("Entered client screen via %s at (%d, %d)", entry_edge, x, y)
+            self._move_cursor_absolute(x, y)
+            logger.info("Entered screen via %s at (%d, %d)", entry_edge, x, y)
             return x, y
 
     def leave_screen(self) -> None:
@@ -224,31 +262,31 @@ class WindowsInputInjector:
                 min_x, min_y, width, height = self._bounds
                 max_x = min_x + width - 1
                 max_y = min_y + height - 1
-                cx, cy = self._get_cursor_pos()
-                nx = cx + pkt.dx
-                ny = cy + pkt.dy
+                nx = self._cur_x + pkt.dx
+                ny = self._cur_y + pkt.dy
                 ov = self._return_overshoot_px
 
-                if self._entry_edge == "left" and nx < min_x - ov:
-                    norm = (cy - min_y) / max(height - 1, 1)
-                    self.leave_screen()
-                    return ("left", min(max(norm, 0.0), 1.0))
-                if self._entry_edge == "right" and nx > max_x + ov:
-                    norm = (cy - min_y) / max(height - 1, 1)
-                    self.leave_screen()
-                    return ("right", min(max(norm, 0.0), 1.0))
-                if self._entry_edge == "top" and ny < min_y - ov:
-                    norm = (cx - min_x) / max(width - 1, 1)
-                    self.leave_screen()
-                    return ("top", min(max(norm, 0.0), 1.0))
-                if self._entry_edge == "bottom" and ny > max_y + ov:
-                    norm = (cx - min_x) / max(width - 1, 1)
-                    self.leave_screen()
-                    return ("bottom", min(max(norm, 0.0), 1.0))
+                # Brief anti-bounce grace (120ms) after enter_screen so residual edge swipe never bounces right back
+                can_return = (time.monotonic() - self._entered_at) >= 0.12
+                if can_return:
+                    if self._entry_edge == "left" and nx < min_x - ov:
+                        norm = (self._cur_y - min_y) / max(height - 1, 1)
+                        self.leave_screen()
+                        return ("left", min(max(norm, 0.0), 1.0))
+                    if self._entry_edge == "right" and nx > max_x + ov:
+                        norm = (self._cur_y - min_y) / max(height - 1, 1)
+                        self.leave_screen()
+                        return ("right", min(max(norm, 0.0), 1.0))
+                    if self._entry_edge == "top" and ny < min_y - ov:
+                        norm = (self._cur_x - min_x) / max(width - 1, 1)
+                        self.leave_screen()
+                        return ("top", min(max(norm, 0.0), 1.0))
+                    if self._entry_edge == "bottom" and ny > max_y + ov:
+                        norm = (self._cur_x - min_x) / max(width - 1, 1)
+                        self.leave_screen()
+                        return ("bottom", min(max(norm, 0.0), 1.0))
 
-                inp = _INPUT(type=INPUT_MOUSE)
-                inp.union.mi = _MOUSEINPUT(dx=pkt.dx, dy=pkt.dy, mouseData=0, dwFlags=MOUSEEVENTF_MOVE)
-                self._send_input(inp)
+                self._move_cursor_absolute(nx, ny)
                 return None
 
             if pkt.event_type in (MouseEventType.BUTTON_DOWN, MouseEventType.BUTTON_UP):

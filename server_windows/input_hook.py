@@ -7,6 +7,7 @@ import ctypes
 import logging
 import sys
 import threading
+import time
 import weakref
 from ctypes import wintypes
 from typing import Callable, Optional
@@ -214,6 +215,7 @@ class LowLevelInputHook:
         self._panic_hotkey = self._normalize_panic_hotkey(panic_hotkey)
 
         self._remote_mode = False
+        self._remote_entered_at: float = 0.0
         self._lock = threading.RLock()
 
         # Physical pressed keys (for accurate modifier detection across mode switches)
@@ -278,6 +280,7 @@ class LowLevelInputHook:
             self._pass_up_vks = set(self._local_pressed_vks)
             self._pass_up_buttons = set(self._local_pressed_buttons)
             set_cursor_pos(self._anchor_x, self._anchor_y)
+            self._remote_entered_at = time.monotonic()
             self._remote_mode = True
             logger.info("InputHook -> REMOTE mode (anchor=%d,%d)", self._anchor_x, self._anchor_y)
 
@@ -441,6 +444,9 @@ class LowLevelInputHook:
                 raw_dx = x - self._anchor_x
                 raw_dy = y - self._anchor_y
                 if raw_dx == 0 and raw_dy == 0:
+                    return
+                # Discard pre-SetCursorPos stale edge coordinates right after entering REMOTE mode
+                if (time.monotonic() - self._remote_entered_at) < 0.06 and (abs(raw_dx) > 250 or abs(raw_dy) > 250):
                     return
                 if self._mouse_sensitivity != 1.0:
                     dx = int(round(raw_dx * self._mouse_sensitivity))

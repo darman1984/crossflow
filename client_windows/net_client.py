@@ -238,6 +238,7 @@ class CrossFlowNetClient:
         self._control_gen: int = 0
         self._return_cooldown_until: float = 0.0
         self._server_physical_anchor: Optional[tuple[int, int]] = None
+        self._server_control_started_at: float = 0.0
         self._peer_edge_detector = EdgeDetector(
             monitors=[],
             nodes=[],
@@ -567,18 +568,19 @@ class CrossFlowNetClient:
     def _on_local_mouse_move(self, x: int, y: int) -> None:
         now = time.monotonic()
 
-        # If Server is currently controlling this Client and the user physically moves
-        # this Client's mouse/touchpad (>= 12px), reclaim local control smoothly!
+        # If Server is currently controlling this Client and the user deliberately moves
+        # this Client's own physical mouse/touchpad (>= 30px after 0.35s entry grace), reclaim local control!
         if self.injector.is_active:
+            if (now - self._server_control_started_at) < 0.35:
+                return
             anchor = self._server_physical_anchor
             if anchor is None:
                 self._server_physical_anchor = (x, y)
                 return
-            if abs(x - anchor[0]) >= 12 or abs(y - anchor[1]) >= 12:
+            if abs(x - anchor[0]) >= 30 or abs(y - anchor[1]) >= 30:
                 self._server_physical_anchor = None
                 self.injector.leave_screen()
-                self._return_cooldown_until = now + 0.18
-                # Tell Server to exit REMOTE mode
+                self._return_cooldown_until = now + 0.25
                 self._dispatch_queue.put(("reclaim_local", self._control_gen, (self._server_edge or "left", 0.5)))
                 self._set_status("connected", "보안 연결됨 (서브 PC 로컬 조작)")
             return
@@ -972,6 +974,7 @@ class CrossFlowNetClient:
             edge = str(payload.get("edge", "left"))
             norm_pos = float(payload.get("norm_pos", 0.5))
             self._server_physical_anchor = None
+            self._server_control_started_at = time.monotonic()
             self.injector.enter_screen(edge, norm_pos)
             self._set_status("controlling", "메인 PC에서 제어 중")
         elif mtype == MessageType.LEAVE_SCREEN:

@@ -184,19 +184,51 @@ class TestBidirectionalControl(unittest.TestCase):
                 enable_local_hook=False,
             )
             client.injector._active = True
+            client._server_control_started_at = 0.0
             # First physical move sets anchor
             client._on_local_mouse_move(400, 400)
             self.assertTrue(client.injector.is_active)
-            # Tiny 3px desk vibration does NOT reclaim
-            client._on_local_mouse_move(403, 402)
+            # Tiny 10px nudge does NOT reclaim
+            client._on_local_mouse_move(410, 405)
             self.assertTrue(client.injector.is_active)
-            # Intentional >= 12px physical movement reclaims local control immediately
-            client._on_local_mouse_move(420, 400)
+            # Intentional >= 30px physical movement reclaims local control immediately
+            client._on_local_mouse_move(440, 400)
             self.assertFalse(client.injector.is_active)
             # Reclaim LEAVE_SCREEN queued for server
             item = client._dispatch_queue.get_nowait()
             assert item is not None
             self.assertEqual(item[0], "reclaim_local")
+
+    def test_absolute_1to1_mouse_injection_and_pre_anchor_jump_suppression(self) -> None:
+        from client_windows.input_injector import (
+            MOUSEEVENTF_ABSOLUTE,
+            MOUSEEVENTF_MOVE,
+            MOUSEEVENTF_VIRTUALDESK,
+            WindowsInputInjector,
+        )
+        from server_windows.input_hook import WM_MOUSEMOVE, LowLevelInputHook
+
+        sent_flags: list[int] = []
+        inj = WindowsInputInjector()
+        inj._bounds = (0, 0, 1920, 1080)
+        inj._send_input = lambda inp: sent_flags.append(inp.union.mi.dwFlags)  # type: ignore[method-assign]
+        inj.enter_screen("left", 0.5, exact_pos=(10, 540))
+        self.assertEqual((inj._cur_x, inj._cur_y), (10, 540))
+        inj.inject_mouse(MousePacket(MouseEventType.MOVE, MouseButton.NONE, 25, -10, 1, 1))
+        self.assertEqual((inj._cur_x, inj._cur_y), (35, 530))
+        expected_flag = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+        self.assertTrue(all(f == expected_flag for f in sent_flags))
+
+        # Pre-SetCursorPos stale edge coordinate (~960px jump) within 60ms of enter_remote_mode is ignored
+        deltas: list[tuple[int, int]] = []
+        hook = LowLevelInputHook(
+            on_remote_mouse=lambda _ev, _btn, dx, dy: deltas.append((dx, dy)),
+            anchor_pos=(960, 540),
+        )
+        hook.enter_remote_mode()
+        hook.process_mouse_event(WM_MOUSEMOVE, 0, 540)      # stale edge (-960px) -> ignored!
+        hook.process_mouse_event(WM_MOUSEMOVE, 968, 542)    # real delta (+8, +2) -> delivered!
+        self.assertEqual(deltas, [(8, 2)])
 
 
 if __name__ == "__main__":

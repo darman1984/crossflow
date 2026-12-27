@@ -130,6 +130,7 @@ class CrossFlowServerController:
         # Enables peer clients (Sub PC) to inject mouse/keyboard onto this Main PC (Bidirectional KVM)
         self.input_injector = WindowsInputInjector()
         self._peer_physical_anchor: Optional[tuple[int, int]] = None
+        self._peer_control_started_at: float = 0.0
 
         self.input_hook = LowLevelInputHook(
             on_local_mouse_move=self._on_local_mouse_move,
@@ -312,19 +313,21 @@ class CrossFlowServerController:
     def _on_local_mouse_move(self, x: int, y: int) -> None:
         now = time.monotonic()
 
-        # If a peer client is currently controlling this Main PC and the user physically
-        # moves Main PC's own mouse (>= 12px), smoothly reclaim local control!
+        # If a peer client is currently controlling this Main PC and the user deliberately
+        # moves Main PC's own physical mouse (>= 30px after 0.35s entry grace), reclaim local control!
         controller_id = self.net_server.remote_controller_id
         if controller_id:
+            if (now - self._peer_control_started_at) < 0.35:
+                return
             anchor = self._peer_physical_anchor
             if anchor is None:
                 self._peer_physical_anchor = (x, y)
                 return
-            if abs(x - anchor[0]) >= 12 or abs(y - anchor[1]) >= 12:
+            if abs(x - anchor[0]) >= 30 or abs(y - anchor[1]) >= 30:
                 self._peer_physical_anchor = None
                 self.input_injector.leave_screen()
                 self.net_server.send_panic_release_to_peer(controller_id, "메인 PC 물리 마우스 조작")
-                self._return_cooldown_until = now + 0.18
+                self._return_cooldown_until = now + 0.25
                 self.signals.mode_changed.emit("local", "로컬 메인 PC 제어 중")
             return
 
@@ -418,11 +421,11 @@ class CrossFlowServerController:
             return
         self.net_server.set_remote_controller(device_id)
         self._peer_physical_anchor = None
-        # Compute exact pixel on Server monitor matching the topology boundary
+        self._peer_control_started_at = time.monotonic()
+        # Compute exact pixel on Server monitor matching the topology boundary and warp ONCE via SendInput!
         client_return_edge = OPPOSITE_EDGE.get(entry_edge, "left")
         rx, ry = self.edge_detector.map_return_point(device_id, client_return_edge, norm_pos, inset_px=10)
-        self.input_injector.enter_screen(entry_edge, norm_pos)
-        self.input_injector._set_cursor_pos(rx, ry)
+        self.input_injector.enter_screen(entry_edge, norm_pos, exact_pos=(rx, ry))
         rec = self.device_store.get(device_id)
         label = rec.name if rec else device_id
         self.signals.mode_changed.emit("remote", f"피어에서 제어 중: {label}")
