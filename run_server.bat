@@ -3,10 +3,6 @@ chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
 
-echo ==================================================
-echo   CrossFlow - Main PC (Server) Launcher
-echo ==================================================
-
 if not exist ".venv\Scripts\python.exe" (
     echo [1/2] Creating Python virtual environment ^(.venv^)...
     python -m venv .venv
@@ -28,7 +24,10 @@ if errorlevel 1 (
     )
 )
 
-echo Starting CrossFlow Server...
-".venv\Scripts\python.exe" server_windows\main_server.py %*
-if errorlevel 1 pause
+REM Launch silently via pythonw.exe (no lingering black console window; runs in System Tray)
+if exist ".venv\Scripts\pythonw.exe" (
+    start "" ".venv\Scripts\pythonw.exe" server_windows\main_server.py %*
+) else (
+    start "" ".venv\Scripts\python.exe" server_windows\main_server.py %*
+)
 endlocal

@@ -24,6 +24,7 @@ from shared.device_store import (
     TopologyNode,
     TopologyStore,
 )
+from shared.win32_tray import TrayMenuItem, Win32TrayIcon
 
 
 def _get_local_lan_ip() -> str:
@@ -355,6 +356,38 @@ def run_tk_server_app(controller: object, instance_guard: object) -> int:
     status_lbl = ttk.Label(top_bar, textvariable=status_var, font=("Segoe UI", 10, "bold"))
     status_lbl.pack(side="left")
 
+    tray_holder: dict[str, Optional[Win32TrayIcon]] = {"tray": None}
+    hidden_notice_shown = {"done": False}
+
+    def show_window() -> None:
+        refresh_all()
+        root.deiconify()
+        root.lift()
+        try:
+            root.focus_force()
+        except Exception:
+            pass
+
+    def hide_to_tray() -> None:
+        root.withdraw()
+        tr = tray_holder.get("tray")
+        if tr is not None and not hidden_notice_shown["done"]:
+            hidden_notice_shown["done"] = True
+            tr.show_balloon(
+                f"{APP_NAME} 서버 백그라운드 실행 중",
+                "트레이 아이콘을 클릭하면 창을 다시 열 수 있습니다. 종료는 트레이 우클릭 메뉴를 사용하세요.",
+            )
+
+    def quit_completely() -> None:
+        tr = tray_holder.get("tray")
+        if tr is not None:
+            tr.stop()
+        controller.stop()  # type: ignore[attr-defined]
+        instance_guard.release()  # type: ignore[attr-defined]
+        root.destroy()
+
+    ttk.Button(top_bar, text="완전 종료", command=quit_completely).pack(side="right", padx=(4, 0))
+    ttk.Button(top_bar, text="트레이로 숨기기", command=hide_to_tray).pack(side="right", padx=(4, 0))
     ttk.Button(
         top_bar,
         text="비상 탈출 (메인 PC 복귀)",
@@ -800,19 +833,43 @@ def run_tk_server_app(controller: object, instance_guard: object) -> int:
             except queue.Empty:
                 break
             if ev == "mode":
-                _mode, detail = args
+                mode, detail = args
                 cnt = len(controller.net_server.get_connected_device_ids())  # type: ignore[attr-defined]
-                status_var.set(f"상태: {detail} (연결 {cnt}대)")
+                text = f"상태: {detail} (연결 {cnt}대)"
+                status_var.set(text)
+                tr = tray_holder.get("tray")
+                if tr is not None:
+                    tr.update(
+                        tooltip=f"{APP_NAME} 서버 - {detail} (연결 {cnt}대)",
+                        color_hex="#10B981" if mode == "remote" else "#2563EB",
+                    )
             elif ev == "clients":
                 refresh_all()
                 cnt = len(controller.net_server.get_connected_device_ids())  # type: ignore[attr-defined]
-                detail = (
-                    "원격 제어 중" if controller.input_hook.is_remote_mode else "로컬 메인 PC 제어 중"  # type: ignore[attr-defined]
-                )
+                is_rem = bool(controller.input_hook.is_remote_mode)  # type: ignore[attr-defined]
+                detail = "원격 제어 중" if is_rem else "로컬 메인 PC 제어 중"
                 status_var.set(f"상태: {detail} (연결 {cnt}대)")
+                tr = tray_holder.get("tray")
+                if tr is not None:
+                    tr.update(
+                        tooltip=f"{APP_NAME} 서버 - {detail} (연결 {cnt}대)",
+                        color_hex="#10B981" if is_rem else "#2563EB",
+                    )
             elif ev == "toast":
                 title, msg = args
                 status_var.set(f"알림: {title} - {msg}")
+                tr = tray_holder.get("tray")
+                if tr is not None:
+                    tr.show_balloon(title, msg)
+            elif ev == "show":
+                show_window()
+            elif ev == "quick_pin":
+                notebook.select(0)
+                gen_pin()
+                show_window()
+            elif ev == "quit":
+                quit_completely()
+                return
         tick_pin()
         root.after(250, pump_events)
 
@@ -820,15 +877,46 @@ def run_tk_server_app(controller: object, instance_guard: object) -> int:
     controller.signals.clients_changed.connect(lambda: ui_queue.put(("clients", ())))  # type: ignore[attr-defined]
     controller.signals.toast_requested.connect(lambda t, m: ui_queue.put(("toast", (t, m))))  # type: ignore[attr-defined]
 
-    def on_close() -> None:
-        controller.stop()  # type: ignore[attr-defined]
-        instance_guard.release()  # type: ignore[attr-defined]
-        root.destroy()
+    def build_tray_menu() -> list[TrayMenuItem]:
+        cnt = len(controller.net_server.get_connected_device_ids())  # type: ignore[attr-defined]
+        st = "원격 제어 중" if controller.input_hook.is_remote_mode else "로컬 제어 중"  # type: ignore[attr-defined]
+        return [
+            TrayMenuItem(f"CrossFlow 서버: {st} (연결 {cnt}대)", enabled=False),
+            TrayMenuItem("", separator=True),
+            TrayMenuItem("설정 및 디스플레이 배치 열기", callback=lambda: ui_queue.put(("show", ()))),
+            TrayMenuItem("6자리 PIN 빠른 생성", callback=lambda: ui_queue.put(("quick_pin", ()))),
+            TrayMenuItem(
+                "비상 탈출 (메인 PC로 복귀)",
+                callback=lambda: controller.panic_release("트레이 메뉴 비상 탈출"),  # type: ignore[attr-defined]
+            ),
+            TrayMenuItem("", separator=True),
+            TrayMenuItem("CrossFlow 서버 완전 종료", callback=lambda: ui_queue.put(("quit", ()))),
+        ]
 
-    root.protocol("WM_DELETE_WINDOW", on_close)
+    tray = Win32TrayIcon(
+        tooltip=f"{APP_NAME} 서버 - 로컬 제어 중",
+        color_hex="#2563EB",
+        menu_builder=build_tray_menu,
+        on_activate=lambda: ui_queue.put(("show", ())),
+    )
+    if tray.start():
+        tray_holder["tray"] = tray
+        # Clicking [X] minimizes to system tray instead of exiting!
+        root.protocol("WM_DELETE_WINDOW", hide_to_tray)
+    else:
+        root.protocol("WM_DELETE_WINDOW", quit_completely)
 
     controller.start()  # type: ignore[attr-defined]
     refresh_all()
+
+    # If devices are already registered, start silently in the system tray!
+    if tray_holder["tray"] is not None and len(device_store.list_all()) > 0:
+        root.withdraw()
+        tray_holder["tray"].show_balloon(
+            f"{APP_NAME} 서버 백그라운드 시작됨",
+            f"트레이에서 실행 중입니다. 비상 탈출: {controller.settings.panic_hotkey}",  # type: ignore[attr-defined]
+        )
+
     root.after(250, pump_events)
     root.mainloop()
     return 0

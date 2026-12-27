@@ -478,6 +478,41 @@ def _run_tk_gui(args: argparse.Namespace) -> int:
 
     ttk.Button(opt_row, text="페어링 초기화", command=reset_pair).pack(side="right")
 
+    from shared.win32_tray import TrayMenuItem, Win32TrayIcon
+
+    tray_holder: dict[str, Optional[Win32TrayIcon]] = {"tray": None}
+    hidden_notice_shown = {"done": False}
+
+    def show_window() -> None:
+        root.deiconify()
+        root.lift()
+        try:
+            root.focus_force()
+        except Exception:
+            pass
+
+    def hide_to_tray() -> None:
+        root.withdraw()
+        tr = tray_holder.get("tray")
+        if tr is not None and not hidden_notice_shown["done"]:
+            hidden_notice_shown["done"] = True
+            tr.show_balloon(
+                f"{APP_NAME} 클라이언트 백그라운드 실행 중",
+                "트레이 아이콘을 클릭하면 창을 다시 열 수 있습니다. 종료는 트레이 우클릭 메뉴를 사용하세요.",
+            )
+
+    def quit_completely() -> None:
+        tr = tray_holder.get("tray")
+        if tr is not None:
+            tr.stop()
+        client.stop()
+        root.destroy()
+
+    bottom_row = ttk.Frame(main_frame)
+    bottom_row.pack(fill="x", pady=(4, 0))
+    ttk.Button(bottom_row, text="트레이로 숨기기", command=hide_to_tray).pack(side="left")
+    ttk.Button(bottom_row, text="완전 종료", command=quit_completely).pack(side="right")
+
     def pump() -> None:
         while True:
             try:
@@ -489,22 +524,63 @@ def _run_tk_gui(args: argparse.Namespace) -> int:
                 status_var.set(f"상태: {detail}")
                 color = "#059669" if state in ("connected", "controlling") else ("#D97706" if state != "disconnected" else "#475569")
                 status_lbl.config(fg=color)
+                tr = tray_holder.get("tray")
+                if tr is not None:
+                    tray_color = (
+                        "#2563EB"
+                        if state == "controlling"
+                        else ("#10B981" if state == "connected" else ("#F59E0B" if state != "disconnected" else "#64748B"))
+                    )
+                    tr.update(tooltip=f"{APP_NAME} 클라이언트 - {detail}", color_hex=tray_color)
             elif ev == "pair":
                 ip, _name, port, reason = payload
                 if ip and not ip_var.get().strip():
                     ip_var.set(ip)
                     port_var.set(str(port))
                 status_var.set(f"상태: {reason}")
+                show_window()
+            elif ev == "show":
+                show_window()
+            elif ev == "quit":
+                quit_completely()
+                return
         root.after(200, pump)
 
-    def on_close() -> None:
-        client.stop()
-        root.destroy()
+    def build_tray_menu() -> list[TrayMenuItem]:
+        _st, detail = client.status
+        return [
+            TrayMenuItem(f"CrossFlow 클라이언트: {detail}", enabled=False),
+            TrayMenuItem("", separator=True),
+            TrayMenuItem("연결 / PIN 페어링 창 열기", callback=lambda: ui_queue.put(("show", ()))),
+            TrayMenuItem("지금 재연결", callback=client.reconnect_now),
+            TrayMenuItem("", separator=True),
+            TrayMenuItem("CrossFlow 클라이언트 완전 종료", callback=lambda: ui_queue.put(("quit", ()))),
+        ]
 
-    root.protocol("WM_DELETE_WINDOW", on_close)
+    tray = Win32TrayIcon(
+        tooltip=f"{APP_NAME} 클라이언트 - 시작 중",
+        color_hex="#64748B",
+        menu_builder=build_tray_menu,
+        on_activate=lambda: ui_queue.put(("show", ())),
+    )
+    if tray.start():
+        tray_holder["tray"] = tray
+        root.protocol("WM_DELETE_WINDOW", hide_to_tray)
+    else:
+        root.protocol("WM_DELETE_WINDOW", quit_completely)
 
     client.start(server_ip=args.server, control_port=args.port)
-    root.after(150, scan_servers)
+
+    # Already paired -> start silently in the system tray!
+    if tray_holder["tray"] is not None and bool(cred_store.get().psk):
+        root.withdraw()
+        tray_holder["tray"].show_balloon(
+            f"{APP_NAME} 클라이언트 백그라운드 시작됨",
+            "메인 PC에 자동 연결합니다. 설정은 트레이 아이콘을 클릭하세요.",
+        )
+    else:
+        root.after(150, scan_servers)
+
     root.after(200, pump)
     root.mainloop()
     return 0
