@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import shutil
 import socket
+import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 APP_NAME = "CrossFlow"
 APP_VERSION = "1.0.0"
@@ -95,18 +100,38 @@ class AppSettings:
 
 
 def load_settings(path: Optional[Path] = None) -> AppSettings:
-    """Load settings from JSON, migrating legacy defaults and creating defaults if missing."""
+    """Load settings from JSON, migrating legacy defaults safely.
+
+    Safety guarantees (Issue #1-L, #1-O):
+    - Transient OSError/PermissionError on read retries briefly and NEVER overwrites the existing file.
+    - Corrupted JSON is backed up to `<file>.bak` before creating fresh defaults.
+    - Migration save failures never discard the loaded settings or reset device_id.
+    """
     target = path or (get_default_data_dir() / "settings.json")
     if target.exists():
+        raw_text: Optional[str] = None
+        read_error: Optional[OSError] = None
+        for attempt in range(3):
+            try:
+                raw_text = target.read_text(encoding="utf-8")
+                read_error = None
+                break
+            except OSError as exc:
+                read_error = exc
+                if attempt < 2:
+                    time.sleep(0.04)
+
+        if read_error is not None or raw_text is None:
+            logger.warning("Could not read settings file %s (%s); keeping file untouched.", target, read_error)
+            return AppSettings()
+
         loaded: Optional[AppSettings] = None
         migrated = False
         try:
-            raw = json.loads(target.read_text(encoding="utf-8"))
+            raw = json.loads(raw_text)
             if isinstance(raw, dict):
                 raw_ver = int(raw.get("settings_version", 1))
                 loaded = AppSettings.from_dict(raw)
-                # Migrate legacy v1 default ("ScrollLock" previously meant ScrollLock + Ctrl+Alt+Esc)
-                # so laptops without a ScrollLock key never lose Ctrl+Alt+Esc escape (Issue #1-B).
                 if raw_ver < 2:
                     if (loaded.panic_hotkey or "").strip().lower() == "scrolllock":
                         loaded.panic_hotkey = "Both"
@@ -116,14 +141,20 @@ def load_settings(path: Optional[Path] = None) -> AppSettings:
             loaded = None
 
         if loaded is not None:
-            # Isolate migration save errors so a transient PermissionError never resets
-            # the user's device_id or existing settings (Issue #1-L).
             if migrated:
                 try:
                     save_settings(loaded, target)
                 except Exception:
                     pass
             return loaded
+
+        # File was readable but JSON is corrupted -> preserve a backup before resetting (Issue #1-O)
+        backup = target.with_name(target.name + ".bak")
+        try:
+            shutil.copy2(target, backup)
+            logger.warning("Corrupted settings file backed up to %s", backup)
+        except Exception:
+            pass
 
     settings = AppSettings()
     try:

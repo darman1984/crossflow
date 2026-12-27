@@ -618,6 +618,81 @@ class TestFollowUpAK(unittest.TestCase):
             s1.close()
             s2.close()
 
+    # ------------------------------------------------------------------
+    # O: Read PermissionError never overwrites file; corrupted JSON is backed up
+    # ------------------------------------------------------------------
+    def test_O_settings_read_oserror_does_not_overwrite_and_corrupt_json_backs_up(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Transient PermissionError on read -> must NOT overwrite original settings.json
+            p = Path(tmp) / "settings.json"
+            original = json.dumps({"settings_version": 2, "device_id": "precious-id", "device_name": "Host"})
+            p.write_text(original, encoding="utf-8")
+
+            with patch.object(Path, "read_text", side_effect=PermissionError("antivirus lock")):
+                _fallback = load_settings(p)
+            # Original file on disk must remain 100% untouched!
+            self.assertEqual(p.read_text(encoding="utf-8"), original)
+
+            # 2) Corrupted JSON -> backed up to settings.json.bak before resetting
+            p2 = Path(tmp) / "corrupt.json"
+            p2.write_text("{broken json!!!", encoding="utf-8")
+            repaired = load_settings(p2)
+            bak = Path(tmp) / "corrupt.json.bak"
+            self.assertTrue(bak.exists())
+            self.assertEqual(bak.read_text(encoding="utf-8"), "{broken json!!!")
+            self.assertEqual(repaired.settings_version, 2)
+
+    # ------------------------------------------------------------------
+    # P: Healthy disconnect drains UHID_DESTROY and sends EOF before terminate
+    # ------------------------------------------------------------------
+    def test_P_healthy_disconnect_delivers_uhid_destroy_and_eof(self) -> None:
+        written: list[bytes] = []
+        eof_closed = threading.Event()
+        terminated = False
+
+        class _HealthyStdin:
+            def write(self, data: bytes) -> int:
+                written.append(data)
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                eof_closed.set()
+
+        class _HealthyProc:
+            def __init__(self) -> None:
+                self.stdin = _HealthyStdin()
+
+            def poll(self):
+                return 0 if eof_closed.is_set() else None
+
+            def wait(self, timeout=None):
+                eof_closed.wait(timeout=timeout)
+                return 0
+
+            def terminate(self) -> None:
+                nonlocal terminated
+                terminated = True
+
+            def kill(self) -> None:
+                self.terminate()
+
+        bridge = AdbUhidBridge(device_id="android-p", serial="192.168.0.80:5555")
+        proc = _HealthyProc()
+        bridge._proc = proc  # type: ignore[assignment]
+        bridge._connected = True
+        bridge._uhid_active = True
+        bridge._start_writer_thread(proc)  # type: ignore[arg-type]
+
+        bridge.disconnect()
+        self.assertTrue(eof_closed.is_set())
+        self.assertGreaterEqual(len(written), 1)
+        self.assertFalse(terminated)
+
 
 if __name__ == "__main__":
     unittest.main()

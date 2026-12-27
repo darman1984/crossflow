@@ -423,6 +423,12 @@ class AdbUhidBridge:
             while True:
                 item = wq.get()
                 if item is None:
+                    # Send clean EOF after draining queued UHID_DESTROY so remote shell exits cleanly (Issue #1-P)
+                    try:
+                        if proc.stdin is not None:
+                            proc.stdin.close()
+                    except Exception:
+                        pass
                     break
                 if proc.stdin is None or proc.poll() is not None:
                     self._handle_broken_pipe("Android ADB 파이프 종료")
@@ -634,18 +640,28 @@ class AdbUhidBridge:
         except queue.Full:
             pass
 
+        writer_drained = True
         if writer_thread is not None and writer_thread.is_alive() and threading.current_thread() is not writer_thread:
             writer_thread.join(timeout=0.25)
+            writer_drained = not writer_thread.is_alive()
 
         if proc is not None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=0.5)
-            except Exception:
+            # If writer drained UHID_DESTROY + EOF cleanly, briefly let remote shell exit naturally (Issue #1-P);
+            # otherwise (hung pipe, Issue #1-M) terminate immediately without extra waiting.
+            if writer_drained and proc.poll() is None:
                 try:
-                    proc.kill()
+                    proc.wait(timeout=0.15)
                 except Exception:
                     pass
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
 
     def _write_uhid_frame(self, frame: bytes) -> bool:
         proc = self._proc
