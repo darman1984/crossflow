@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# CrossFlow runtime credentials & local state
+data/devices.json
+data/client_auth.json
+data/settings.json
+data/topology.json
+*.tmp

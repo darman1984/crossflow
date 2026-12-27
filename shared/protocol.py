@@ -1,0 +1,249 @@
+"""Wire protocol serialization for CrossFlow.
+
+- UDP Mouse Channel (port 45102): Exact 11-byte big-endian binary struct `>BBhhIB`.
+- TCP Control Channel (port 45101): 4-byte length prefix (`>I`) + UTF-8 JSON envelope.
+- UDP Discovery Channel (port 45100): Compact UTF-8 JSON datagrams with magic tag.
+"""
+
+from __future__ import annotations
+
+import json
+import socket
+import struct
+from dataclasses import dataclass
+from enum import IntEnum, StrEnum
+from typing import Any, Optional
+
+from .config import MAX_TCP_MESSAGE_BYTES
+
+# Exact 11-byte binary mouse packet layout:
+#   packet_type (uint8,  1B)
+#   button      (uint8,  1B)
+#   dx          (int16,  2B)
+#   dy          (int16,  2B)
+#   seq         (uint32, 4B)
+#   session_tag (uint8,  1B)
+# Total = 11 bytes.
+MOUSE_PACKET_FORMAT = ">BBhhIB"
+MOUSE_PACKET_SIZE = struct.calcsize(MOUSE_PACKET_FORMAT)
+assert MOUSE_PACKET_SIZE == 11, f"Expected 11-byte mouse packet, got {MOUSE_PACKET_SIZE}"
+
+TCP_HEADER_FORMAT = ">I"
+TCP_HEADER_SIZE = struct.calcsize(TCP_HEADER_FORMAT)
+
+DISCOVERY_MAGIC = "CROSSFLOW_DISCOVERY_V1"
+
+
+class MouseEventType(IntEnum):
+    MOVE = 1
+    BUTTON_DOWN = 2
+    BUTTON_UP = 3
+    WHEEL = 4
+    HWHEEL = 5
+
+
+class MouseButton(IntEnum):
+    NONE = 0
+    LEFT = 1
+    RIGHT = 2
+    MIDDLE = 3
+    X1 = 4
+    X2 = 5
+
+
+class MessageType(StrEnum):
+    # UDP Discovery
+    DISCOVER_PING = "discover_ping"
+    DISCOVER_PONG = "discover_pong"
+
+    # Pairing & Session Authentication
+    PAIR_REQUEST = "pair_request"
+    PAIR_RESPONSE = "pair_response"
+    AUTH_CHALLENGE = "auth_challenge"
+    AUTH_RESPONSE = "auth_response"
+    AUTH_RESULT = "auth_result"
+
+    # KVM Focus Switching
+    ENTER_SCREEN = "enter_screen"
+    LEAVE_SCREEN = "leave_screen"
+    PANIC_RELEASE = "panic_release"
+
+    # Keyboard Control
+    KEY_EVENT = "key_event"
+    RELEASE_ALL_KEYS = "release_all_keys"
+
+    # Clipboard
+    CLIPBOARD_TEXT = "clipboard_text"
+
+    # Keepalive & Metadata
+    HEARTBEAT = "heartbeat"
+    HEARTBEAT_ACK = "heartbeat_ack"
+    SCREEN_INFO = "screen_info"
+
+
+class ProtocolError(ValueError):
+    """Raised when a packet cannot be parsed or violates wire invariants."""
+
+
+@dataclass(slots=True)
+class MousePacket:
+    event_type: MouseEventType
+    button: MouseButton
+    dx: int
+    dy: int
+    seq: int
+    session_tag: int
+
+
+def _clamp_int16(value: int) -> int:
+    if value < -32768:
+        return -32768
+    if value > 32767:
+        return 32767
+    return int(value)
+
+
+def pack_mouse_packet(
+    event_type: MouseEventType | int,
+    button: MouseButton | int,
+    dx: int,
+    dy: int,
+    seq: int,
+    session_tag: int,
+) -> bytes:
+    """Serialize a mouse event into an exact 11-byte binary packet."""
+    return struct.pack(
+        MOUSE_PACKET_FORMAT,
+        int(event_type) & 0xFF,
+        int(button) & 0xFF,
+        _clamp_int16(dx),
+        _clamp_int16(dy),
+        int(seq) & 0xFFFFFFFF,
+        int(session_tag) & 0xFF,
+    )
+
+
+def unpack_mouse_packet(data: bytes) -> MousePacket:
+    """Deserialize an 11-byte binary mouse packet."""
+    if len(data) != MOUSE_PACKET_SIZE:
+        raise ProtocolError(
+            f"Invalid mouse packet length: expected {MOUSE_PACKET_SIZE}, got {len(data)}"
+        )
+    raw_type, raw_button, dx, dy, seq, session_tag = struct.unpack(MOUSE_PACKET_FORMAT, data)
+    try:
+        ev_type = MouseEventType(raw_type)
+    except ValueError as exc:
+        raise ProtocolError(f"Unknown mouse event type: {raw_type}") from exc
+    try:
+        btn = MouseButton(raw_button)
+    except ValueError as exc:
+        raise ProtocolError(f"Unknown mouse button: {raw_button}") from exc
+    return MousePacket(
+        event_type=ev_type,
+        button=btn,
+        dx=dx,
+        dy=dy,
+        seq=seq,
+        session_tag=session_tag,
+    )
+
+
+def is_seq_newer(seq: int, last_seq: int) -> bool:
+    """Compare uint32 sequence numbers with wraparound awareness."""
+    if last_seq < 0:
+        return True
+    diff = (seq - last_seq) & 0xFFFFFFFF
+    return 0 < diff < 0x80000000
+
+
+def encode_tcp_message(msg_type: MessageType | str, payload: Optional[dict[str, Any]] = None) -> bytes:
+    """Encode a JSON message with a 4-byte big-endian length header."""
+    envelope = {
+        "type": str(msg_type),
+        "payload": payload if payload is not None else {},
+    }
+    body = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(body) > MAX_TCP_MESSAGE_BYTES:
+        raise ProtocolError(f"TCP message exceeds max size ({len(body)} > {MAX_TCP_MESSAGE_BYTES})")
+    return struct.pack(TCP_HEADER_FORMAT, len(body)) + body
+
+
+def decode_tcp_payload(raw_json: bytes) -> dict[str, Any]:
+    """Decode raw UTF-8 JSON bytes into a validated message envelope."""
+    try:
+        obj = json.loads(raw_json.decode("utf-8"))
+    except Exception as exc:
+        raise ProtocolError(f"Malformed TCP JSON payload: {exc}") from exc
+    if not isinstance(obj, dict) or "type" not in obj:
+        raise ProtocolError("TCP JSON envelope missing required 'type' field")
+    payload = obj.get("payload")
+    if payload is None:
+        obj["payload"] = {}
+    elif not isinstance(payload, dict):
+        raise ProtocolError("TCP JSON envelope 'payload' must be a dict")
+    return obj
+
+
+def _recv_exact(sock: socket.socket, n: int) -> Optional[bytes]:
+    """Read exactly n bytes from a TCP socket, returning None on clean EOF."""
+    chunks = bytearray()
+    while len(chunks) < n:
+        chunk = sock.recv(n - len(chunks))
+        if not chunk:
+            if not chunks:
+                return None
+            raise ConnectionError("Unexpected EOF while reading framed TCP message")
+        chunks.extend(chunk)
+    return bytes(chunks)
+
+
+def recv_tcp_message(sock: socket.socket) -> Optional[dict[str, Any]]:
+    """Read and decode a single length-prefixed JSON message from a TCP socket."""
+    header = _recv_exact(sock, TCP_HEADER_SIZE)
+    if header is None:
+        return None
+    (length,) = struct.unpack(TCP_HEADER_FORMAT, header)
+    if length == 0 or length > MAX_TCP_MESSAGE_BYTES:
+        raise ProtocolError(f"Invalid TCP frame length: {length}")
+    body = _recv_exact(sock, length)
+    if body is None:
+        raise ConnectionError("Unexpected EOF while reading TCP frame body")
+    return decode_tcp_payload(body)
+
+
+def send_tcp_message(
+    sock: socket.socket,
+    msg_type: MessageType | str,
+    payload: Optional[dict[str, Any]] = None,
+) -> None:
+    """Encode and transmit a single framed JSON message over TCP."""
+    frame = encode_tcp_message(msg_type, payload)
+    sock.sendall(frame)
+
+
+def encode_discovery_packet(
+    msg_type: MessageType | str,
+    payload: Optional[dict[str, Any]] = None,
+) -> bytes:
+    """Encode a UDP LAN discovery datagram."""
+    envelope = {
+        "magic": DISCOVERY_MAGIC,
+        "type": str(msg_type),
+        "payload": payload if payload is not None else {},
+    }
+    return json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def decode_discovery_packet(data: bytes) -> Optional[dict[str, Any]]:
+    """Decode a UDP LAN discovery datagram; returns None if magic doesn't match."""
+    try:
+        obj = json.loads(data.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(obj, dict) or obj.get("magic") != DISCOVERY_MAGIC:
+        return None
+    if "type" not in obj:
+        return None
+    if not isinstance(obj.get("payload"), dict):
+        obj["payload"] = {}
+    return obj

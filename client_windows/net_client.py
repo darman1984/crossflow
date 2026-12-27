@@ -1,0 +1,574 @@
+"""Windows client networking: LAN auto-discovery, PIN pairing, HMAC auth, heartbeat, and auto-reconnect."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import socket
+import threading
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from client_windows.input_injector import WindowsInputInjector
+from server_windows.clipboard_sync import ClipboardSyncManager
+from shared.config import (
+    CONTROL_PORT,
+    DISCOVERY_PORT,
+    HEARTBEAT_INTERVAL_SEC,
+    HEARTBEAT_TIMEOUT_SEC,
+    MOUSE_UDP_PORT,
+    RECONNECT_BASE_DELAY_SEC,
+    RECONNECT_MAX_DELAY_SEC,
+    SOCKET_CONNECT_TIMEOUT_SEC,
+    AppSettings,
+    get_default_data_dir,
+)
+from shared.crypto_auth import compute_hmac
+from shared.protocol import (
+    MOUSE_PACKET_SIZE,
+    MessageType,
+    decode_discovery_packet,
+    encode_discovery_packet,
+    is_seq_newer,
+    recv_tcp_message,
+    send_tcp_message,
+    unpack_mouse_packet,
+)
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class DiscoveredServer:
+    ip: str
+    server_id: str
+    server_name: str
+    control_port: int
+    mouse_port: int
+    version: str = "1.0.0"
+    pairing_active: bool = False
+
+
+@dataclass
+class ClientCredential:
+    server_id: str = ""
+    server_name: str = ""
+    server_ip: str = ""
+    control_port: int = CONTROL_PORT
+    psk: str = ""
+
+
+class ClientCredentialStore:
+    """Persists paired server PSK credentials in client_auth.json."""
+
+    def __init__(self, path: Optional[Path] = None) -> None:
+        self._path = path or (get_default_data_dir() / "client_auth.json")
+        self._lock = threading.Lock()
+        self._cred = ClientCredential()
+        self.load()
+
+    def load(self) -> ClientCredential:
+        with self._lock:
+            if self._path.exists():
+                try:
+                    raw = json.loads(self._path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        valid = {f.name for f in ClientCredential.__dataclass_fields__.values()}
+                        self._cred = ClientCredential(**{k: v for k, v in raw.items() if k in valid})
+                except Exception:
+                    self._cred = ClientCredential()
+            return ClientCredential(**asdict(self._cred))
+
+    def save(self, cred: ClientCredential) -> None:
+        with self._lock:
+            self._cred = cred
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(asdict(cred), indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self._path)
+
+    def get(self) -> ClientCredential:
+        with self._lock:
+            return ClientCredential(**asdict(self._cred))
+
+    def clear(self) -> None:
+        self.save(ClientCredential())
+
+
+def discover_servers(discovery_port: int = DISCOVERY_PORT, timeout: float = 2.0) -> list[DiscoveredServer]:
+    """Broadcast UDP DISCOVER_PING on the LAN and collect responding CrossFlow servers."""
+    found: dict[str, DiscoveredServer] = {}
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.settimeout(0.3)
+
+    ping = encode_discovery_packet(MessageType.DISCOVER_PING, {"client": "windows"})
+    deadline = time.monotonic() + timeout
+    try:
+        # Send twice to mitigate single-packet UDP broadcast loss on Wi-Fi
+        for _ in range(2):
+            try:
+                sock.sendto(ping, ("255.255.255.255", discovery_port))
+            except OSError:
+                pass
+            try:
+                sock.sendto(ping, ("127.0.0.1", discovery_port))
+            except OSError:
+                pass
+
+            end_burst = min(deadline, time.monotonic() + timeout / 2.0)
+            while time.monotonic() < end_burst:
+                try:
+                    data, addr = sock.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                msg = decode_discovery_packet(data)
+                if not msg or msg.get("type") != MessageType.DISCOVER_PONG:
+                    continue
+                p = msg.get("payload", {})
+                sid = str(p.get("server_id") or addr[0])
+                found[sid] = DiscoveredServer(
+                    ip=addr[0],
+                    server_id=sid,
+                    server_name=str(p.get("server_name", addr[0])),
+                    control_port=int(p.get("control_port", CONTROL_PORT)),
+                    mouse_port=int(p.get("mouse_port", MOUSE_UDP_PORT)),
+                    version=str(p.get("version", "1.0.0")),
+                    pairing_active=bool(p.get("pairing_active", False)),
+                )
+    finally:
+        sock.close()
+
+    return list(found.values())
+
+
+class CrossFlowNetClient:
+    """Manages persistent connection to a CrossFlow server, UDP mouse reception, and clipboard sync."""
+
+    def __init__(
+        self,
+        settings: AppSettings,
+        cred_store: Optional[ClientCredentialStore] = None,
+        on_status_changed: Optional[Callable[[str, str], None]] = None,
+        on_pairing_needed: Optional[Callable[[str, str, int, str], None]] = None,
+    ) -> None:
+        self.settings = settings
+        self.cred_store = cred_store or ClientCredentialStore()
+        self.injector = WindowsInputInjector()
+        self.clipboard = ClipboardSyncManager(
+            on_local_change=self._on_local_clipboard_change,
+            enabled=settings.clipboard_sync_enabled,
+            max_bytes=settings.clipboard_max_bytes,
+        )
+
+        self.on_status_changed = on_status_changed
+        self.on_pairing_needed = on_pairing_needed
+
+        self._lock = threading.RLock()
+        self._running = False
+        self._connected = False
+        self._status = "disconnected"
+        self._status_detail = "대기 중"
+
+        self._tcp_sock: Optional[socket.socket] = None
+        self._tcp_send_lock = threading.Lock()
+        self._udp_sock: Optional[socket.socket] = None
+        self._udp_port: int = MOUSE_UDP_PORT
+        self._session_tag: int = 0
+        self._last_mouse_seq: int = -1
+        self._last_pong_ts: float = 0.0
+
+        self._target_ip: str = ""
+        self._target_port: int = settings.control_port
+        self._wake_event = threading.Event()
+        self._main_thread: Optional[threading.Thread] = None
+        self._udp_thread: Optional[threading.Thread] = None
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected
+
+    @property
+    def status(self) -> tuple[str, str]:
+        return self._status, self._status_detail
+
+    def _set_status(self, state: str, detail: str) -> None:
+        self._status = state
+        self._status_detail = detail
+        cb = self.on_status_changed
+        if cb:
+            try:
+                cb(state, detail)
+            except Exception:
+                pass
+
+    def _bind_udp_socket(self) -> int:
+        if self._udp_sock is not None:
+            return self._udp_port
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("0.0.0.0", self.settings.mouse_port or MOUSE_UDP_PORT))
+        except OSError:
+            # Fallback to ephemeral port (e.g. when server and client run on same host)
+            sock.bind(("0.0.0.0", 0))
+        sock.settimeout(0.5)
+        self._udp_sock = sock
+        self._udp_port = int(sock.getsockname()[1])
+        return self._udp_port
+
+    def start(self, server_ip: Optional[str] = None, control_port: Optional[int] = None) -> None:
+        if self._running:
+            if server_ip:
+                self.set_target_server(server_ip, control_port or self.settings.control_port)
+            return
+
+        cred = self.cred_store.get()
+        self._target_ip = server_ip or cred.server_ip or self.settings.last_server_ip
+        self._target_port = control_port or cred.control_port or self.settings.control_port
+
+        self._bind_udp_socket()
+        self._running = True
+        self.clipboard.start()
+
+        self._udp_thread = threading.Thread(target=self._udp_mouse_loop, name="CrossFlow-ClientUDP", daemon=True)
+        self._udp_thread.start()
+
+        self._main_thread = threading.Thread(target=self._connection_supervisor, name="CrossFlow-ClientNet", daemon=True)
+        self._main_thread.start()
+
+    def stop(self) -> None:
+        self._running = False
+        self._wake_event.set()
+        self.injector.leave_screen()
+        self.clipboard.stop()
+        self._close_tcp()
+        if self._udp_sock is not None:
+            try:
+                self._udp_sock.close()
+            except Exception:
+                pass
+            self._udp_sock = None
+        self._set_status("disconnected", "중지됨")
+
+    def set_target_server(self, ip: str, port: int = CONTROL_PORT) -> None:
+        with self._lock:
+            self._target_ip = ip.strip()
+            self._target_port = int(port)
+        self._close_tcp()
+        self._wake_event.set()
+
+    def reconnect_now(self) -> None:
+        self._close_tcp()
+        self._wake_event.set()
+
+    def reset_pairing(self) -> None:
+        self.cred_store.clear()
+        self._close_tcp()
+        self._set_status("disconnected", "저장된 페어링 초기화됨")
+
+    def pair_with_server(self, server_ip: str, control_port: int, pin: str) -> tuple[bool, str]:
+        """Perform 6-digit PIN pairing against a CrossFlow server and store the issued PSK."""
+        udp_port = self._bind_udp_socket()
+        sw, sh, dpi = self.injector.get_primary_screen_meta()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(SOCKET_CONNECT_TIMEOUT_SEC)
+        try:
+            sock.connect((server_ip.strip(), int(control_port)))
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            challenge = recv_tcp_message(sock)
+            if not challenge or challenge.get("type") != MessageType.AUTH_CHALLENGE:
+                return False, "서버 핸드셰이크 응답이 올바르지 않습니다."
+
+            send_tcp_message(
+                sock,
+                MessageType.PAIR_REQUEST,
+                {
+                    "pin": pin.strip(),
+                    "device_id": self.settings.device_id,
+                    "device_name": self.settings.device_name,
+                    "device_type": "windows",
+                    "udp_port": udp_port,
+                    "screen_width": sw,
+                    "screen_height": sh,
+                    "dpi_scale": dpi,
+                },
+            )
+            resp = recv_tcp_message(sock)
+            if not resp or resp.get("type") != MessageType.PAIR_RESPONSE:
+                return False, "서버로부터 페어링 응답을 받지 못했습니다."
+
+            p = resp.get("payload", {})
+            if not p.get("accepted"):
+                return False, str(p.get("reason", "페어링이 거절되었습니다."))
+
+            cred = ClientCredential(
+                server_id=str(p.get("server_id", "")),
+                server_name=str(p.get("server_name", server_ip)),
+                server_ip=server_ip.strip(),
+                control_port=int(control_port),
+                psk=str(p.get("psk", "")),
+            )
+            self.cred_store.save(cred)
+            self.set_target_server(cred.server_ip, cred.control_port)
+            return True, f"{cred.server_name} ({cred.server_ip}) 페어링 완료"
+        except Exception as exc:
+            return False, f"서버 연결 실패: {exc}"
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    def _send_tcp(self, msg_type: MessageType | str, payload: Optional[dict[str, Any]] = None) -> bool:
+        with self._tcp_send_lock:
+            sock = self._tcp_sock
+            if sock is None:
+                return False
+            try:
+                send_tcp_message(sock, msg_type, payload)
+                return True
+            except Exception:
+                return False
+
+    def _close_tcp(self) -> None:
+        with self._lock:
+            sock = self._tcp_sock
+            self._tcp_sock = None
+            self._connected = False
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    def _on_local_clipboard_change(self, text: str) -> None:
+        if self._connected and self.settings.clipboard_sync_enabled:
+            self._send_tcp(
+                MessageType.CLIPBOARD_TEXT,
+                {"text": text, "origin_id": self.settings.device_id, "timestamp": time.time()},
+            )
+
+    def _connection_supervisor(self) -> None:
+        backoff = RECONNECT_BASE_DELAY_SEC
+        while self._running:
+            cred = self.cred_store.get()
+            target_ip = self._target_ip or cred.server_ip
+            target_port = self._target_port or cred.control_port or CONTROL_PORT
+
+            # Auto-discover server if we have a PSK or no IP yet
+            if not target_ip:
+                self._set_status("searching", "LAN에서 CrossFlow 서버 자동 탐색 중...")
+                servers = discover_servers(self.settings.discovery_port, timeout=1.8)
+                if servers:
+                    # Prefer matching server_id if already paired
+                    chosen = next((s for s in servers if cred.server_id and s.server_id == cred.server_id), servers[0])
+                    target_ip = chosen.ip
+                    target_port = chosen.control_port
+                    self._target_ip = target_ip
+                    self._target_port = target_port
+                else:
+                    self._set_status("disconnected", "서버를 찾지 못했습니다. (자동 재탐색 중)")
+                    self._wake_event.wait(timeout=backoff)
+                    self._wake_event.clear()
+                    backoff = min(backoff * 1.5, RECONNECT_MAX_DELAY_SEC)
+                    continue
+
+            if not cred.psk:
+                self._set_status("pairing_required", f"서버 발견 ({target_ip}) - 6자리 PIN 페어링 필요")
+                if self.on_pairing_needed:
+                    try:
+                        self.on_pairing_needed(target_ip, cred.server_name or target_ip, target_port, "최초 기기 등록이 필요합니다.")
+                    except Exception:
+                        pass
+                self._wake_event.wait(timeout=5.0)
+                self._wake_event.clear()
+                continue
+
+            ok, need_pair, reason = self._run_single_session(target_ip, target_port, cred)
+            self.injector.leave_screen()
+            self._close_tcp()
+
+            if not self._running:
+                break
+
+            if ok:
+                backoff = RECONNECT_BASE_DELAY_SEC
+            elif need_pair:
+                self._set_status("pairing_required", reason)
+                if self.on_pairing_needed:
+                    try:
+                        self.on_pairing_needed(target_ip, cred.server_name or target_ip, target_port, reason)
+                    except Exception:
+                        pass
+                self._wake_event.wait(timeout=6.0)
+                self._wake_event.clear()
+                continue
+            else:
+                self._set_status("reconnecting", f"{reason} ({backoff:.0f}초 후 재연결)")
+                self._wake_event.wait(timeout=backoff)
+                self._wake_event.clear()
+                backoff = min(backoff * 1.6, RECONNECT_MAX_DELAY_SEC)
+
+    def _run_single_session(
+        self,
+        server_ip: str,
+        control_port: int,
+        cred: ClientCredential,
+    ) -> tuple[bool, bool, str]:
+        self._set_status("connecting", f"{server_ip}:{control_port} 연결 중...")
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(SOCKET_CONNECT_TIMEOUT_SEC)
+        try:
+            sock.connect((server_ip, int(control_port)))
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+            challenge = recv_tcp_message(sock)
+            if not challenge or challenge.get("type") != MessageType.AUTH_CHALLENGE:
+                return False, False, "서버 핸드셰이크 실패"
+
+            cp = challenge.get("payload", {})
+            nonce = str(cp.get("nonce", ""))
+            server_name = str(cp.get("server_name", server_ip))
+            sw, sh, dpi = self.injector.get_primary_screen_meta()
+            sig = compute_hmac(cred.psk, nonce, self.settings.device_id)
+
+            send_tcp_message(
+                sock,
+                MessageType.AUTH_RESPONSE,
+                {
+                    "device_id": self.settings.device_id,
+                    "device_name": self.settings.device_name,
+                    "device_type": "windows",
+                    "nonce_hmac": sig,
+                    "udp_port": self._udp_port,
+                    "screen_width": sw,
+                    "screen_height": sh,
+                    "dpi_scale": dpi,
+                },
+            )
+
+            auth_res = recv_tcp_message(sock)
+            if not auth_res or auth_res.get("type") != MessageType.AUTH_RESULT:
+                return False, False, "인증 응답 수신 실패"
+
+            ap = auth_res.get("payload", {})
+            if not ap.get("accepted"):
+                return False, bool(ap.get("need_pairing", False)), str(ap.get("reason", "인증 거부"))
+
+            with self._lock:
+                self._tcp_sock = sock
+                self._connected = True
+                self._session_tag = int(ap.get("session_tag", 0))
+                self._last_mouse_seq = -1
+                self._last_pong_ts = time.monotonic()
+
+            self._set_status("connected", f"연결됨: {server_name} ({server_ip})")
+            logger.info("Connected to CrossFlow server %s (%s)", server_name, server_ip)
+
+            hb_stop = threading.Event()
+            hb_thread = threading.Thread(target=self._heartbeat_loop, args=(hb_stop,), daemon=True)
+            hb_thread.start()
+
+            sock.settimeout(1.0)
+            try:
+                while self._running and self._connected:
+                    try:
+                        msg = recv_tcp_message(sock)
+                    except socket.timeout:
+                        if time.monotonic() - self._last_pong_ts > max(2.5, self.settings.heartbeat_timeout_sec * 1.5):
+                            return True, False, "서버 하트비트 응답 없음"
+                        continue
+                    if msg is None:
+                        return True, False, "서버 연결 종료"
+                    self._handle_server_message(msg)
+            finally:
+                hb_stop.set()
+                hb_thread.join(timeout=1.0)
+
+            return True, False, "연결 종료"
+        except Exception as exc:
+            return False, False, f"연결 오류: {exc}"
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    def _heartbeat_loop(self, stop_event: threading.Event) -> None:
+        while not stop_event.wait(HEARTBEAT_INTERVAL_SEC):
+            if not self._connected:
+                break
+            if not self._send_tcp(MessageType.HEARTBEAT, {"ts": time.time()}):
+                break
+
+    def _handle_server_message(self, msg: dict[str, Any]) -> None:
+        mtype = msg.get("type")
+        payload = msg.get("payload", {})
+        self._last_pong_ts = time.monotonic()
+
+        if mtype == MessageType.HEARTBEAT_ACK:
+            return
+        elif mtype == MessageType.ENTER_SCREEN:
+            edge = str(payload.get("edge", "left"))
+            norm_pos = float(payload.get("norm_pos", 0.5))
+            self._last_mouse_seq = -1
+            self.injector.enter_screen(edge, norm_pos)
+            self._set_status("controlling", "메인 PC에서 제어 중")
+        elif mtype == MessageType.PANIC_RELEASE:
+            self.injector.leave_screen()
+            self._set_status("connected", "연결됨 (대기)")
+        elif mtype == MessageType.RELEASE_ALL_KEYS:
+            self.injector.release_all_keys()
+        elif mtype == MessageType.KEY_EVENT:
+            self.injector.inject_key(
+                vk_code=int(payload.get("vk_code", 0)),
+                scan_code=int(payload.get("scan_code", 0)),
+                is_down=bool(payload.get("is_down", False)),
+                is_extended=bool(payload.get("is_extended", False)),
+            )
+        elif mtype == MessageType.CLIPBOARD_TEXT:
+            text = payload.get("text")
+            if isinstance(text, str) and self.settings.clipboard_sync_enabled:
+                self.clipboard.apply_remote_text(text)
+
+    def _udp_mouse_loop(self) -> None:
+        while self._running:
+            sock = self._udp_sock
+            if sock is None:
+                time.sleep(0.1)
+                continue
+            try:
+                data, _addr = sock.recvfrom(64)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+            if not self._connected or len(data) != MOUSE_PACKET_SIZE:
+                continue
+            try:
+                pkt = unpack_mouse_packet(data)
+            except Exception:
+                continue
+
+            if self._session_tag and pkt.session_tag != self._session_tag:
+                continue
+            if not is_seq_newer(pkt.seq, self._last_mouse_seq):
+                continue
+            self._last_mouse_seq = pkt.seq
+
+            returned = self.injector.inject_mouse(pkt)
+            if returned is not None:
+                return_edge, norm_pos = returned
+                self._send_tcp(
+                    MessageType.LEAVE_SCREEN,
+                    {"edge": return_edge, "norm_pos": round(norm_pos, 4)},
+                )
+                self._set_status("connected", "연결됨 (메인 PC로 복귀)")
