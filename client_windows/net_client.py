@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from client_windows.input_injector import WindowsInputInjector
-from server_windows.clipboard_sync import ClipboardSyncManager
+from server_windows.clipboard_sync import ClipboardSyncManager, sanitize_clipboard_text
 from shared.config import (
     CONTROL_PORT,
     DISCOVERY_PORT,
@@ -33,8 +33,9 @@ from shared.crypto_auth import (
     compute_pair_client_proof,
     compute_pair_server_proof,
     compute_x25519_shared_secret,
+    cpace_derive_pairing_key,
+    cpace_generate_message,
     decrypt_psk_from_pairing,
-    derive_pairing_key,
     derive_session_keys,
     generate_ephemeral_keypair,
     generate_nonce,
@@ -44,10 +45,12 @@ from shared.protocol import (
     AUTHENTICATED_MOUSE_PACKET_SIZE,
     MessageType,
     MouseButton,
+    ProtocolError,
     TcpMessageReader,
     decode_discovery_packet,
     disable_udp_connreset,
     encode_discovery_packet,
+    encode_tcp_message,
     is_seq_newer,
     send_tcp_message,
     set_exclusive_addr,
@@ -150,14 +153,24 @@ def discover_servers(discovery_port: int = DISCOVERY_PORT, timeout: float = 2.0)
                 if not msg or msg.get("type") != MessageType.DISCOVER_PONG:
                     continue
                 p = msg.get("payload", {})
-                sid = str(p.get("server_id") or addr[0])
+                # Guard against malformed discovery responses crashing client thread (Issue #1-I)
+                try:
+                    ctrl_port = int(p.get("control_port", CONTROL_PORT))
+                    mouse_port = int(p.get("mouse_port", MOUSE_UDP_PORT))
+                    if not (1 <= ctrl_port <= 65535 and 1 <= mouse_port <= 65535):
+                        continue
+                    sid = str(p.get("server_id") or addr[0])
+                    sname = str(p.get("server_name", addr[0]))
+                    ver = str(p.get("version", "1.0.0"))
+                except (ValueError, TypeError):
+                    continue
                 found[sid] = DiscoveredServer(
                     ip=addr[0],
                     server_id=sid,
-                    server_name=str(p.get("server_name", addr[0])),
-                    control_port=int(p.get("control_port", CONTROL_PORT)),
-                    mouse_port=int(p.get("mouse_port", MOUSE_UDP_PORT)),
-                    version=str(p.get("version", "1.0.0")),
+                    server_name=sname,
+                    control_port=ctrl_port,
+                    mouse_port=mouse_port,
+                    version=ver,
                     pairing_active=bool(p.get("pairing_active", False)),
                 )
     finally:
@@ -297,7 +310,7 @@ class CrossFlowNetClient:
         self._set_status("disconnected", "저장된 페어링 초기화됨")
 
     def pair_with_server(self, server_ip: str, control_port: int, pin: str) -> tuple[bool, str]:
-        """Perform PIN-bound X25519 pairing without sending PIN or PSK in plaintext (#13)."""
+        """Perform CPace PAKE pairing (zero plaintext PIN/PSK, immune to offline brute-force, Issue #1-E)."""
         udp_port = self._bind_udp_socket()
         sw, sh, dpi = self.injector.get_primary_screen_meta()
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -312,31 +325,45 @@ class CrossFlowNetClient:
 
             cp = challenge.get("payload", {})
             server_nonce = str(cp.get("nonce", "")).strip()
-            server_ephem_pub = str(cp.get("server_ephem_pub", "")).strip()
+            cpace_y = str(cp.get("cpace_y", "")).strip()
             server_id = str(cp.get("server_id", "")).strip()
-            if not server_nonce or not server_ephem_pub:
+            if not server_nonce:
                 return False, "서버가 보안 페어링(프로토콜 v2)을 지원하지 않습니다."
+            if not cpace_y:
+                return False, "서버에서 페어링 모드가 활성화되어 있지 않습니다."
 
-            client_ephem_priv, client_ephem_pub = generate_ephemeral_keypair()
             client_nonce = generate_nonce()
-            shared_secret = compute_x25519_shared_secret(client_ephem_priv, server_ephem_pub)
-            pair_key = derive_pairing_key(shared_secret, pin, server_nonce, client_nonce)
+            try:
+                cpace_cli_priv, cpace_x = cpace_generate_message(pin, server_nonce, server_id)
+                pair_key = cpace_derive_pairing_key(
+                    cpace_cli_priv,
+                    cpace_y,
+                    server_nonce,
+                    client_nonce,
+                    cpace_y,
+                    cpace_x,
+                    server_id,
+                    self.settings.device_id,
+                )
+            except Exception:
+                return False, "서버의 CPace 공개점이 올바르지 않습니다."
+
             pin_proof = compute_pair_client_proof(
                 pair_key,
                 server_nonce,
                 client_nonce,
-                server_ephem_pub,
-                client_ephem_pub,
+                cpace_y,
+                cpace_x,
                 self.settings.device_id,
             )
 
-            # NOTE: Plaintext PIN is NEVER transmitted over the network (#13)
+            # Plaintext PIN is NEVER sent; CPace blocks offline brute-force even by a rogue server (Issue #1-E)
             send_tcp_message(
                 sock,
                 MessageType.PAIR_REQUEST,
                 {
                     "client_nonce": client_nonce,
-                    "client_ephem_pub": client_ephem_pub,
+                    "cpace_x": cpace_x,
                     "pin_proof": pin_proof,
                     "device_id": self.settings.device_id,
                     "device_name": self.settings.device_name,
@@ -360,8 +387,8 @@ class CrossFlowNetClient:
                 pair_key,
                 server_nonce,
                 client_nonce,
-                server_ephem_pub,
-                client_ephem_pub,
+                cpace_y,
+                cpace_x,
                 resp_server_id,
                 self.settings.device_id,
             )
@@ -399,10 +426,16 @@ class CrossFlowNetClient:
             cipher = self._tcp_cipher
             if sock is None:
                 return False
+            # Separate encoding/validation errors from socket I/O errors (Issue #1-H)
             try:
-                send_tcp_message(sock, msg_type, payload, cipher=cipher)
+                frame = encode_tcp_message(msg_type, payload, cipher=cipher)
+            except (ProtocolError, ValueError, UnicodeError) as exc:
+                logger.warning("Dropping unencodable TCP message (%s): %s", msg_type, exc)
+                return False
+            try:
+                sock.sendall(frame)
                 return True
-            except Exception:
+            except OSError:
                 self._connected = False
                 try:
                     sock.close()
@@ -426,9 +459,12 @@ class CrossFlowNetClient:
 
     def _on_local_clipboard_change(self, text: str) -> None:
         if self._connected and self.settings.clipboard_sync_enabled:
+            sanitized = sanitize_clipboard_text(text, self.settings.clipboard_max_bytes)
+            if sanitized is None:
+                return
             self._send_tcp(
                 MessageType.CLIPBOARD_TEXT,
-                {"text": text, "origin_id": self.settings.device_id, "timestamp": time.time()},
+                {"text": sanitized, "origin_id": self.settings.device_id, "timestamp": time.time()},
             )
 
     def rediscover_paired_server(self, timeout: float = 1.8) -> Optional[DiscoveredServer]:
@@ -683,7 +719,8 @@ class CrossFlowNetClient:
         elif mtype == MessageType.ENTER_SCREEN:
             edge = str(payload.get("edge", "left"))
             norm_pos = float(payload.get("norm_pos", 0.5))
-            self._last_mouse_seq = -1
+            # Do NOT reset _last_mouse_seq on ENTER_SCREEN; server seq increases monotonically
+            # across the entire session, preventing replay of earlier UDP packets (Issue #1-J).
             self.injector.enter_screen(edge, norm_pos)
             self._set_status("controlling", "메인 PC에서 제어 중")
         elif mtype == MessageType.PANIC_RELEASE:

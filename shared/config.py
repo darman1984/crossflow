@@ -52,6 +52,7 @@ def _default_hostname() -> str:
 class AppSettings:
     """Persistent user and network configuration."""
 
+    settings_version: int = 2
     device_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     device_name: str = field(default_factory=_default_hostname)
     discovery_port: int = DISCOVERY_PORT
@@ -94,13 +95,24 @@ class AppSettings:
 
 
 def load_settings(path: Optional[Path] = None) -> AppSettings:
-    """Load settings from JSON, creating defaults if missing or invalid."""
+    """Load settings from JSON, migrating legacy defaults and creating defaults if missing."""
     target = path or (get_default_data_dir() / "settings.json")
     if target.exists():
         try:
             raw = json.loads(target.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
+                raw_ver = int(raw.get("settings_version", 1))
                 settings = AppSettings.from_dict(raw)
+                migrated = False
+                # Migrate legacy v1 default ("ScrollLock" previously meant ScrollLock + Ctrl+Alt+Esc)
+                # so laptops without a ScrollLock key never lose Ctrl+Alt+Esc escape (Issue #1-B).
+                if raw_ver < 2:
+                    if (settings.panic_hotkey or "").strip().lower() == "scrolllock":
+                        settings.panic_hotkey = "Both"
+                    settings.settings_version = 2
+                    migrated = True
+                if migrated:
+                    save_settings(settings, target)
                 return settings
         except Exception:
             pass

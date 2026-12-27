@@ -404,11 +404,16 @@ class LowLevelInputHook:
             self._trigger_panic(f"비상 탈출 단축키 입력 ({self._panic_hotkey})")
             return True
 
-        # Let UP events for keys that were pressed locally BEFORE switching pass through (#6-1)
-        if is_up and vk in self._pass_up_vks:
-            self._pass_up_vks.discard(vk)
-            self._local_pressed_vks.discard(vk)
-            return False
+        # Keys pressed locally BEFORE switching:
+        # - Suppress auto-repeat key-down so remote never receives a down without an up (Issue #1-F)
+        # - Pass key-up through to local Windows so local modifiers never get stuck (#6-1)
+        if vk in self._pass_up_vks:
+            if is_up:
+                self._pass_up_vks.discard(vk)
+                self._local_pressed_vks.discard(vk)
+                return False
+            if is_down:
+                return True
 
         if is_down or is_up:
             cb = self.on_remote_key

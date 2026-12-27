@@ -26,7 +26,8 @@ from shared.crypto_auth import (
     compute_pair_client_proof,
     compute_pair_server_proof,
     compute_x25519_shared_secret,
-    derive_pairing_key,
+    cpace_derive_pairing_key,
+    cpace_generate_message,
     derive_session_keys,
     derive_session_tag,
     encrypt_psk_for_pairing,
@@ -40,15 +41,18 @@ from shared.protocol import (
     MessageType,
     MouseButton,
     MouseEventType,
+    ProtocolError,
     TcpMessageReader,
     decode_discovery_packet,
     disable_udp_connreset,
     encode_discovery_packet,
+    encode_tcp_message,
     pack_authenticated_mouse_packet,
     pack_mouse_packet,
     send_tcp_message,
     set_exclusive_addr,
 )
+from server_windows.clipboard_sync import sanitize_clipboard_text
 
 logger = logging.getLogger(__name__)
 
@@ -92,10 +96,17 @@ class ClientSession:
         with self.send_lock:
             if self.closed:
                 return False
+            # Separate encoding/validation errors from socket I/O errors so oversized/bad
+            # clipboard payloads never tear down a healthy TCP session (Issue #1-H).
             try:
-                send_tcp_message(self.sock, msg_type, payload, cipher=self.cipher)
+                frame = encode_tcp_message(msg_type, payload, cipher=self.cipher)
+            except (ProtocolError, ValueError, UnicodeError) as exc:
+                logger.warning("Dropping unencodable TCP message (%s) for %s: %s", msg_type, self.device_id, exc)
+                return False
+            try:
+                self.sock.sendall(frame)
                 return True
-            except Exception:
+            except OSError:
                 self.closed = True
                 try:
                     self.sock.close()
@@ -167,16 +178,20 @@ class CrossFlowNetServer:
         self._notify_clients_changed()
 
     def get_connected_device_ids(self) -> set[str]:
+        # Snapshot virtual targets under _lock, then check is_connected OUTSIDE _lock
+        # so a stalled ADB bridge can never block server _lock or the mouse hook (Issue #1-D).
         with self._lock:
             ids = {
                 did
                 for did, sess in self._sessions.items()
                 if not sess.closed and not self.device_store.is_blocked(did)
             }
-            for did, bridge in self._virtual_targets.items():
-                if bridge.is_connected and not self.device_store.is_blocked(did):
-                    ids.add(did)
-            return ids
+            vtargets = list(self._virtual_targets.items())
+
+        for did, bridge in vtargets:
+            if bridge.is_connected and not self.device_store.is_blocked(did):
+                ids.add(did)
+        return ids
 
     def is_device_connected(self, device_id: str) -> bool:
         return device_id in self.get_connected_device_ids()
@@ -361,9 +376,13 @@ class CrossFlowNetServer:
             vbridge.send_key(vk_code, scan_code, is_down, is_extended)
 
     def broadcast_clipboard(self, text: str, exclude_device_id: Optional[str] = None) -> None:
+        sanitized = sanitize_clipboard_text(text, self.settings.clipboard_max_bytes)
+        if sanitized is None:
+            logger.warning("Skipping clipboard broadcast exceeding safe wire/UTF-8 limits (Issue #1-H)")
+            return
         self._clipboard_seq += 1
         payload = {
-            "text": text,
+            "text": sanitized,
             "origin_id": exclude_device_id or self.settings.device_id,
             "seq": self._clipboard_seq,
             "timestamp": time.time(),
@@ -382,7 +401,7 @@ class CrossFlowNetServer:
                 continue
             if vbridge.is_connected:
                 try:
-                    vbridge.send_clipboard(text)
+                    vbridge.send_clipboard(sanitized)
                 except Exception:
                     pass
 
@@ -488,6 +507,18 @@ class CrossFlowNetServer:
             conn.settimeout(10.0)
             server_nonce = generate_nonce()
             server_ephem_priv, server_ephem_pub = generate_ephemeral_keypair()
+
+            # CPace PAKE commitment (Issue #1-E): commit to Y=[y]G(pin, nonce) BEFORE client sends X
+            cpace_srv_priv: Any = None
+            cpace_y = ""
+            cpace_pin_snapshot = ""
+            pair_state = self.pairing_manager.get_active_state()
+            if pair_state is not None:
+                cpace_pin_snapshot = pair_state.pin
+                cpace_srv_priv, cpace_y = cpace_generate_message(
+                    cpace_pin_snapshot, server_nonce, self.settings.device_id
+                )
+
             send_tcp_message(
                 conn,
                 MessageType.AUTH_CHALLENGE,
@@ -497,6 +528,7 @@ class CrossFlowNetServer:
                     "server_id": self.settings.device_id,
                     "server_name": self.settings.device_name,
                     "server_ephem_pub": server_ephem_pub,
+                    "cpace_y": cpace_y,
                 },
             )
 
@@ -509,7 +541,13 @@ class CrossFlowNetServer:
 
             if mtype == MessageType.PAIR_REQUEST:
                 self._process_pair_request(
-                    conn, client_ip, server_nonce, server_ephem_priv, server_ephem_pub, payload
+                    conn,
+                    client_ip,
+                    server_nonce,
+                    cpace_srv_priv,
+                    cpace_y,
+                    cpace_pin_snapshot,
+                    payload,
                 )
                 return
             elif mtype == MessageType.AUTH_RESPONSE:
@@ -531,9 +569,19 @@ class CrossFlowNetServer:
             if session.cipher is not None:
                 reader.set_cipher(session.cipher)
 
+            # If this device_id is already active on an older socket, restore local mode BEFORE
+            # swapping sessions so the hook never gets stranded in REMOTE mode (Issue #1-C).
+            with self._lock:
+                old = self._sessions.get(session.device_id)
+                replacing_active = old is not None and self._active_target_id == session.device_id
+            if replacing_active and self.on_active_client_lost:
+                self.on_active_client_lost(session.device_id, "동일 기기 재접속으로 로컬 복귀")
+
             with self._lock:
                 old = self._sessions.get(session.device_id)
                 self._sessions[session.device_id] = session
+                if self._active_target_id == session.device_id and old is not None and old is not session:
+                    self._active_target_id = None
             if old is not None and old is not session:
                 old.closed = True
                 try:
@@ -585,53 +633,67 @@ class CrossFlowNetServer:
         conn: socket.socket,
         client_ip: str,
         server_nonce: str,
-        server_ephem_priv: Any,
-        server_ephem_pub: str,
+        cpace_srv_priv: Any,
+        cpace_y: str,
+        cpace_pin_snapshot: str,
         payload: dict[str, Any],
     ) -> None:
-        """Process PIN-bound X25519 pairing without transmitting PIN or PSK in plaintext (#13)."""
+        """Process CPace PAKE pairing (zero plaintext PIN/PSK, immune to offline brute-force, Issue #1-E)."""
         device_id = str(payload.get("device_id", "")).strip()
         device_name = str(payload.get("device_name", "Windows-Client")).strip() or "Windows-Client"
         device_type = str(payload.get("device_type", "windows")).strip() or "windows"
         client_nonce = str(payload.get("client_nonce", "")).strip()
-        client_ephem_pub = str(payload.get("client_ephem_pub", "")).strip()
+        cpace_x = str(payload.get("cpace_x", "")).strip()
         pin_proof = str(payload.get("pin_proof", "")).strip()
         screen_w = int(payload.get("screen_width", 1920))
         screen_h = int(payload.get("screen_height", 1080))
         dpi_scale = float(payload.get("dpi_scale", 1.0))
 
-        if not device_id or not client_nonce or not client_ephem_pub or not pin_proof:
+        if cpace_srv_priv is None or not cpace_y:
             send_tcp_message(
                 conn,
                 MessageType.PAIR_RESPONSE,
-                {"accepted": False, "reason": "보안 페어링 파라미터가 누락되었습니다. (프로토콜 v2 필요)"},
+                {"accepted": False, "reason": "서버에서 페어링 모드가 활성화되어 있지 않습니다."},
+            )
+            return
+
+        if not device_id or not client_nonce or not cpace_x or not pin_proof:
+            send_tcp_message(
+                conn,
+                MessageType.PAIR_RESPONSE,
+                {"accepted": False, "reason": "CPace 보안 페어링 파라미터가 누락되었습니다."},
             )
             return
 
         try:
-            shared_secret = compute_x25519_shared_secret(server_ephem_priv, client_ephem_pub)
+            pair_key = cpace_derive_pairing_key(
+                cpace_srv_priv,
+                cpace_x,
+                server_nonce,
+                client_nonce,
+                cpace_y,
+                cpace_x,
+                self.settings.device_id,
+                device_id,
+            )
         except Exception:
-            send_tcp_message(conn, MessageType.PAIR_RESPONSE, {"accepted": False, "reason": "잘못된 공개키입니다."})
+            send_tcp_message(conn, MessageType.PAIR_RESPONSE, {"accepted": False, "reason": "잘못된 CPace 공개점입니다."})
             return
 
-        derived_pair_key_holder: list[bytes] = []
+        expected_proof = compute_pair_client_proof(
+            pair_key, server_nonce, client_nonce, cpace_y, cpace_x, device_id
+        )
 
         def _check_pin(active_pin: str) -> bool:
-            pk = derive_pairing_key(shared_secret, active_pin, server_nonce, client_nonce)
-            expected_proof = compute_pair_client_proof(
-                pk, server_nonce, client_nonce, server_ephem_pub, client_ephem_pub, device_id
-            )
-            if verify_hex_digest(expected_proof, pin_proof):
-                derived_pair_key_holder.append(pk)
-                return True
-            return False
+            if active_pin != cpace_pin_snapshot:
+                return False
+            return verify_hex_digest(expected_proof, pin_proof)
 
         ok, reason, _matched_pin = self.pairing_manager.verify_with_pin(_check_pin)
-        if not ok or not derived_pair_key_holder:
+        if not ok:
             send_tcp_message(conn, MessageType.PAIR_RESPONSE, {"accepted": False, "reason": reason})
             return
 
-        pair_key = derived_pair_key_holder[0]
         psk = generate_psk()
         rec = DeviceRecord(
             device_id=device_id,
@@ -654,8 +716,8 @@ class CrossFlowNetServer:
             pair_key,
             server_nonce,
             client_nonce,
-            server_ephem_pub,
-            client_ephem_pub,
+            cpace_y,
+            cpace_x,
             self.settings.device_id,
             device_id,
         )
@@ -834,10 +896,12 @@ class CrossFlowNetServer:
                         stale_ids.append(did)
 
             active_id = self._active_target_id
-            if active_id and active_id in self._virtual_targets:
-                vbridge = self._virtual_targets[active_id]
-                if not vbridge.is_connected:
-                    lost_virtual_active = active_id
+            active_vbridge = self._virtual_targets.get(active_id) if active_id else None
+
+        # Check active virtual target OUTSIDE self._lock to prevent lock inversion (Issue #1-D)
+        if active_id and active_vbridge is not None:
+            if not active_vbridge.is_connected:
+                lost_virtual_active = active_id
 
         if timed_out_active:
             logger.warning("Active client %s heartbeat timeout (>%.1fs) -> Panic Switch!", timed_out_active, timeout)

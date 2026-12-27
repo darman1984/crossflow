@@ -67,9 +67,17 @@ class CrossFlowServerController:
         self._monitors: list[MonitorRect] = []
         self._android_bridges: dict[str, AdbUhidBridge] = {}
         self._return_cooldown_until: float = 0.0
+        # Track last-applied ports separately from shared settings object (Issue #1-A)
+        self._applied_ports: tuple[int, int, int] = (
+            self.settings.discovery_port,
+            self.settings.control_port,
+            self.settings.mouse_port,
+        )
+        # Monotonic generation counter to discard stale queued enter/input after panic/leave (Issue #1-G)
+        self._control_gen: int = 0
 
         # Non-blocking FIFO dispatch queue for hook -> network/ADB I/O (#11)
-        self._dispatch_queue: queue.SimpleQueue[Optional[tuple[str, Any]]] = queue.SimpleQueue()
+        self._dispatch_queue: queue.SimpleQueue[Optional[tuple[str, int, Any]]] = queue.SimpleQueue()
         self._dispatch_running = False
         self._dispatch_thread: Optional[threading.Thread] = None
 
@@ -143,11 +151,12 @@ class CrossFlowServerController:
             )
 
     def apply_settings(self, settings: AppSettings) -> None:
-        ports_changed = (
-            settings.discovery_port != self.settings.discovery_port
-            or settings.control_port != self.settings.control_port
-            or settings.mouse_port != self.settings.mouse_port
+        new_ports = (
+            int(settings.discovery_port),
+            int(settings.control_port),
+            int(settings.mouse_port),
         )
+        ports_changed = new_ports != self._applied_ports
         self.settings = settings
         self.net_server.settings = settings
         self.edge_detector.update_options(
@@ -160,7 +169,8 @@ class CrossFlowServerController:
         self.input_hook.set_panic_hotkey(settings.panic_hotkey)
         self.clipboard.enabled = settings.clipboard_sync_enabled
         if ports_changed:
-            logger.info("Network ports changed -> restarting NetServer (#16)")
+            self._applied_ports = new_ports
+            logger.info("Network ports changed -> restarting NetServer (#16, Issue #1-A)")
             self.net_server.restart()
 
     def start(self) -> None:
@@ -192,17 +202,22 @@ class CrossFlowServerController:
         self.net_server.stop()
 
     def _dispatch_loop(self) -> None:
-        """Processes queued hook events strictly in FIFO order off the Win32 hook thread (#11)."""
+        """Processes queued hook events strictly in FIFO order off the Win32 hook thread (#11, Issue #1-G)."""
         while self._dispatch_running:
             item = self._dispatch_queue.get()
             if item is None:
                 break
-            kind, args = item
+            kind, gen, args = item
+            if gen != self._control_gen:
+                continue
             try:
                 if kind == "enter":
                     target_id, entry_edge, norm_pos = args
                     ok = self.net_server.send_enter_screen(target_id, entry_edge, norm_pos)
-                    if not ok:
+                    if gen != self._control_gen:
+                        # Panic/leave occurred while ENTER_SCREEN was in flight -> immediately undo on target
+                        self.net_server.send_leave_and_release(target_id, reason="cancelled_enter")
+                    elif not ok:
                         self.panic_release("원격 화면 진입 실패", expected_device_id=target_id)
                 elif kind == "mouse":
                     ev_type, btn, dx, dy = args
@@ -269,25 +284,29 @@ class CrossFlowServerController:
             return
 
         # Enter remote mode synchronously so input_hook immediately suppresses the triggering
-        # edge-move (#2), then enqueue ENTER_SCREEN so the hook callback never blocks on I/O (#11).
+        # edge-move (#2), then enqueue ENTER_SCREEN with a fresh generation ID (Issue #1-G).
+        with self._lock:
+            self._control_gen += 1
+            gen = self._control_gen
         self.net_server.set_active_target(tr.target_node_id)
         self.input_hook.enter_remote_mode()
-        self._dispatch_queue.put(("enter", (tr.target_node_id, tr.target_entry_edge, tr.norm_pos)))
+        self._dispatch_queue.put(("enter", gen, (tr.target_node_id, tr.target_entry_edge, tr.norm_pos)))
 
         rec = self.device_store.get(tr.target_node_id)
         label = rec.name if rec else tr.target_node_id
         self.signals.mode_changed.emit("remote", f"원격 제어 중: {label}")
 
     def _on_remote_mouse(self, ev_type: MouseEventType, btn: MouseButton, dx: int, dy: int) -> None:
-        self._dispatch_queue.put(("mouse", (ev_type, btn, dx, dy)))
+        self._dispatch_queue.put(("mouse", self._control_gen, (ev_type, btn, dx, dy)))
 
     def _on_remote_key(self, vk: int, scan: int, is_down: bool, is_ext: bool) -> None:
-        self._dispatch_queue.put(("key", (vk, scan, is_down, is_ext)))
+        self._dispatch_queue.put(("key", self._control_gen, (vk, scan, is_down, is_ext)))
 
     def _on_remote_leave(self, device_id: str, return_edge: str, norm_pos: float) -> None:
-        # Only honor LEAVE_SCREEN from the currently controlled target (#9)
         if self.net_server.active_target_id != device_id:
             return
+        with self._lock:
+            self._control_gen += 1
         rx, ry = self.edge_detector.map_return_point(device_id, return_edge, norm_pos, inset_px=10)
         self._return_cooldown_until = time.monotonic() + 0.18
         self.net_server.clear_active_target_if(device_id)
@@ -299,15 +318,15 @@ class CrossFlowServerController:
         reason: str = "사용자 비상 탈출",
         expected_device_id: Optional[str] = None,
     ) -> bool:
-        """Restore local control first, then release keys/buttons on the active target (#5, #9)."""
+        """Restore local control first, invalidate queued events, then release active target (#5, #9, G)."""
         active = self.net_server.active_target_id
         if expected_device_id is not None and active != expected_device_id:
             return False
 
+        with self._lock:
+            self._control_gen += 1
         self._return_cooldown_until = time.monotonic() + 0.35
-        # 1) Immediately restore local input so the user is never trapped
         self.input_hook.exit_remote_mode()
-        # 2) Send RELEASE_ALL_KEYS + PANIC_RELEASE to active target and clear active_target_id (#5)
         if active:
             self.net_server.send_leave_and_release(active, reason=reason)
         self.signals.mode_changed.emit("local", "로컬 메인 PC 제어 중")

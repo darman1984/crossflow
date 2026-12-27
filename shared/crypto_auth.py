@@ -65,6 +65,89 @@ def compute_x25519_shared_secret(priv: X25519PrivateKey, peer_pub_hex: str) -> b
 
 
 # ------------------------------------------------------------------
+# CPace Balanced PAKE over Curve25519 (Elligator 2 + X25519, Issue #1-E)
+# Prevents offline PIN brute-force by BOTH active rogue servers and rogue clients.
+# ------------------------------------------------------------------
+_CURVE25519_P = (1 << 255) - 19
+_CURVE25519_A = 486662
+_ZERO_32 = b"\x00" * 32
+
+
+def _len_prefix(part: bytes) -> bytes:
+    return struct.pack(">I", len(part)) + part
+
+
+def cpace_map_to_curve25519(pin: str, server_nonce: str, server_id: str) -> bytes:
+    """Deterministically hash (PIN, server_nonce, server_id) to a Curve25519 u-coordinate via Elligator 2."""
+    seed = (
+        b"CrossFlow-CPace-Curve25519-v1"
+        + _len_prefix(pin.strip().encode("utf-8"))
+        + _len_prefix(server_nonce.strip().encode("utf-8"))
+        + _len_prefix(server_id.strip().encode("utf-8"))
+    )
+    digest = hashlib.sha512(seed).digest()
+    r = int.from_bytes(digest[:32], "little") % _CURVE25519_P
+    denom = (1 + 2 * r * r) % _CURVE25519_P
+    d = 0 if denom == 0 else (-_CURVE25519_A * pow(denom, _CURVE25519_P - 2, _CURVE25519_P)) % _CURVE25519_P
+    e = (pow(d, 3, _CURVE25519_P) + _CURVE25519_A * d * d + d) % _CURVE25519_P
+    # Legendre symbol chi(e) == 1 (or 0) => d is on curve; otherwise -d - A is guaranteed on curve
+    chi = pow(e, (_CURVE25519_P - 1) // 2, _CURVE25519_P)
+    u = d if chi in (0, 1) else (-d - _CURVE25519_A) % _CURVE25519_P
+    return u.to_bytes(32, "little")
+
+
+def cpace_scalar_mult(priv: X25519PrivateKey, point_32b: bytes) -> bytes:
+    """Multiply a Curve25519 point by a clamped scalar (cofactor-cleared) and reject low-order zero outputs."""
+    if len(point_32b) != 32:
+        raise ValueError("Invalid Curve25519 point length")
+    out = priv.exchange(X25519PublicKey.from_public_bytes(point_32b))
+    if hmac.compare_digest(out, _ZERO_32):
+        raise ValueError("Contributory check failed: low-order Curve25519 point")
+    return out
+
+
+def cpace_generate_message(pin: str, server_nonce: str, server_id: str) -> tuple[X25519PrivateKey, str]:
+    """Generate an ephemeral CPace private scalar and public point Y=[y]G or X=[x]G (hex)."""
+    generator = cpace_map_to_curve25519(pin, server_nonce, server_id)
+    priv = X25519PrivateKey.generate()
+    pub_point = cpace_scalar_mult(priv, generator)
+    return priv, pub_point.hex()
+
+
+def cpace_derive_pairing_key(
+    priv: X25519PrivateKey,
+    peer_point_hex: str,
+    server_nonce: str,
+    client_nonce: str,
+    server_point_hex: str,
+    client_point_hex: str,
+    server_id: str,
+    device_id: str,
+) -> bytes:
+    """Compute the shared CPace pairing key K = [scalar] * peer_point -> ISK -> HKDF-SHA256."""
+    peer_bytes = bytes.fromhex(peer_point_hex.strip())
+    shared_point = cpace_scalar_mult(priv, peer_bytes)
+    transcript = (
+        b"CrossFlow-CPace-ISK-v1"
+        + _len_prefix(shared_point)
+        + _len_prefix(server_nonce.encode("utf-8"))
+        + _len_prefix(client_nonce.encode("utf-8"))
+        + _len_prefix(server_point_hex.lower().encode("utf-8"))
+        + _len_prefix(client_point_hex.lower().encode("utf-8"))
+        + _len_prefix(server_id.encode("utf-8"))
+        + _len_prefix(device_id.encode("utf-8"))
+    )
+    isk = hashlib.sha512(transcript).digest()
+    salt = f"{server_nonce}:{client_nonce}".encode("utf-8")
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        info=b"crossflow-cpace-pairing-key-v1",
+    ).derive(isk)
+
+
+# ------------------------------------------------------------------
 # PIN-bound Pairing Key Derivation & Encrypted PSK Delivery (#13)
 # ------------------------------------------------------------------
 def derive_pairing_key(

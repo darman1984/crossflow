@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import json
 import logging
 import sys
 import threading
@@ -11,12 +12,30 @@ import time
 from ctypes import wintypes
 from typing import Callable, Optional
 
-from shared.config import MAX_CLIPBOARD_BYTES
+from shared.config import MAX_CLIPBOARD_BYTES, MAX_TCP_MESSAGE_BYTES
 
 logger = logging.getLogger(__name__)
 
 CF_UNICODETEXT = 13
 GMEM_MOVEABLE = 0x0002
+_CLIPBOARD_JSON_HEADROOM = 4096
+
+
+def sanitize_clipboard_text(text: str, max_bytes: int = MAX_CLIPBOARD_BYTES) -> Optional[str]:
+    """Sanitize lone UTF-16 surrogates and enforce both raw UTF-8 and JSON-escaped frame limits (Issue #1-H)."""
+    if not isinstance(text, str) or not text:
+        return None
+    # Replace any unpaired surrogates from Windows clipboard so UTF-8 JSON encoding never fails
+    cleaned = text.encode("utf-8", errors="replace").decode("utf-8")
+    raw_len = len(cleaned.encode("utf-8"))
+    if raw_len > max_bytes:
+        return None
+    # Also guard against JSON escape expansion (e.g., 1 MiB of '\n' expands to 2 MiB of '\\n')
+    json_len = len(json.dumps(cleaned, ensure_ascii=False).encode("utf-8"))
+    max_wire = min(MAX_TCP_MESSAGE_BYTES - _CLIPBOARD_JSON_HEADROOM, max_bytes * 2)
+    if json_len > max_wire:
+        return None
+    return cleaned
 
 
 def try_read_clipboard_text() -> tuple[bool, Optional[str]]:
@@ -182,13 +201,14 @@ class ClipboardSyncManager:
         """Apply text received from a remote peer while suppressing echo broadcast."""
         if not self.enabled or text is None:
             return False
-        if len(text.encode("utf-8", errors="replace")) > self.max_bytes:
+        sanitized = sanitize_clipboard_text(text, self.max_bytes)
+        if sanitized is None:
             return False
-        digest = _text_digest(text)
+        digest = _text_digest(sanitized)
         with self._lock:
             if digest == self._last_digest:
                 return True
-            ok = self._write_fn(text)
+            ok = self._write_fn(sanitized)
             if not ok:
                 # Do NOT advance _last_digest on failure so retries succeed (#10)
                 return False
@@ -219,13 +239,14 @@ class ClipboardSyncManager:
             self._last_seq = seq
             if not text:
                 return False
-            if len(text.encode("utf-8", errors="replace")) > self.max_bytes:
+            sanitized = sanitize_clipboard_text(text, self.max_bytes)
+            if sanitized is None:
                 return False
-            digest = _text_digest(text)
+            digest = _text_digest(sanitized)
             if digest == self._last_digest:
                 return False
             self._last_digest = digest
-            text_to_emit = text
+            text_to_emit = sanitized
 
         if text_to_emit is not None:
             try:

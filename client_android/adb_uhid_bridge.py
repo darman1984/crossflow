@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import queue
 import re
 import shlex
 import struct
@@ -343,6 +344,7 @@ class AdbUhidBridge:
         on_return_to_server: Optional[Callable[[str, str, float], None]] = None,
         on_disconnected: Optional[Callable[[str, str], None]] = None,
         coalesce_interval_sec: float = 0.008,
+        write_timeout_sec: float = 1.0,
     ) -> None:
         self.device_id = device_id
         self.serial = serial
@@ -353,6 +355,7 @@ class AdbUhidBridge:
         self.on_return_to_server = on_return_to_server
         self.on_disconnected = on_disconnected
         self._coalesce_interval = max(0.0, float(coalesce_interval_sec))
+        self._write_timeout_sec = max(0.2, float(write_timeout_sec))
 
         self._lock = threading.RLock()
         self._proc: Optional[subprocess.Popen[bytes]] = None
@@ -363,15 +366,21 @@ class AdbUhidBridge:
         self._disconnect_notified = False
         self._intentional_disconnect = False
 
+        # Dedicated async pipe writer so blocking stdin writes NEVER hold _lock (Issue #1-D)
+        self._write_queue: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=256)
+        self._writer_thread: Optional[threading.Thread] = None
+        self._write_started_at: float = 0.0
+
         # HID state
         self._mouse_buttons = 0
         self._kbd_modifiers = 0
         self._pressed_usages: list[int] = []
 
-        # Mouse coalescing state (#19)
+        # Mouse coalescing state + trailing flush timer (#19, Issue #1-K)
         self._pending_dx = 0
         self._pending_dy = 0
         self._last_move_flush = 0.0
+        self._flush_timer: Optional[threading.Timer] = None
 
         # Virtual cursor tracking for return-edge detection
         self._entry_edge = "right"
@@ -381,16 +390,70 @@ class AdbUhidBridge:
 
     @property
     def is_connected(self) -> bool:
-        proc_dead = False
-        with self._lock:
-            if not self._connected:
-                return False
-            if self._proc is not None and self._proc.poll() is not None:
-                proc_dead = True
-        if proc_dead:
+        """Lock-free health check so watchdog / mouse hook NEVER block on a stalled ADB pipe (Issue #1-D)."""
+        if not self._connected:
+            return False
+        proc = self._proc
+        if proc is not None and proc.poll() is not None:
             self._handle_broken_pipe("Android ADB 프로세스 종료 감지")
             return False
+        started = self._write_started_at
+        if started > 0.0 and (time.monotonic() - started) > self._write_timeout_sec:
+            self._abort_stalled_proc(proc, "Android ADB 파이프 응답 시간 초과")
+            return False
         return True
+
+    def _abort_stalled_proc(self, proc: Optional[subprocess.Popen[bytes]], reason: str) -> None:
+        self._handle_broken_pipe(reason)
+        if proc is not None:
+            def _killer() -> None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            threading.Thread(target=_killer, daemon=True).start()
+
+    def _start_writer_thread(self, proc: subprocess.Popen[bytes]) -> None:
+        """Dedicated thread performing all blocking proc.stdin writes outside self._lock (Issue #1-D)."""
+        wq: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=256)
+        self._write_queue = wq
+        self._write_started_at = 0.0
+
+        def _writer() -> None:
+            while True:
+                item = wq.get()
+                if item is None:
+                    break
+                if proc.stdin is None or proc.poll() is not None:
+                    self._handle_broken_pipe("Android ADB 파이프 종료")
+                    break
+                self._write_started_at = time.monotonic()
+                try:
+                    proc.stdin.write(item)
+                    proc.stdin.flush()
+                except Exception:
+                    self._write_started_at = 0.0
+                    self._handle_broken_pipe("Android ADB 파이프 쓰기 실패")
+                    break
+                self._write_started_at = 0.0
+
+        t = threading.Thread(target=_writer, name=f"CrossFlow-ADBWrite-{self.device_id}", daemon=True)
+        self._writer_thread = t
+        t.start()
+
+    def _enqueue_pipe_bytes(self, data: bytes) -> bool:
+        if not self._connected:
+            return False
+        started = self._write_started_at
+        if started > 0.0 and (time.monotonic() - started) > self._write_timeout_sec:
+            self._abort_stalled_proc(self._proc, "Android ADB 파이프 응답 시간 초과")
+            return False
+        try:
+            self._write_queue.put_nowait(data)
+            return True
+        except queue.Full:
+            self._abort_stalled_proc(self._proc, "Android ADB 송신 버퍼 가득 참")
+            return False
 
     def _start_proc_watcher(self, proc: subprocess.Popen[bytes]) -> None:
         """Wait for subprocess termination in background and trigger on_disconnected immediately (#1)."""
@@ -470,6 +533,7 @@ class AdbUhidBridge:
                 self._connected = True
                 self._uhid_active = True
                 self._uhid_encoding = "mksh_octal" if ready_line == "UHID_READY_OCTAL" else "base64"
+                self._start_writer_thread(proc)
                 self._start_proc_watcher(proc)
                 self._write_uhid_frame(pack_uhid_create2())
                 mode_label = "zero-fork mksh" if self._uhid_encoding == "mksh_octal" else "base64"
@@ -499,6 +563,7 @@ class AdbUhidBridge:
                 self._proc = fallback_proc
                 self._connected = True
                 self._uhid_active = False
+                self._start_writer_thread(fallback_proc)
                 self._start_proc_watcher(fallback_proc)
                 return (
                     True,
@@ -507,13 +572,38 @@ class AdbUhidBridge:
 
             return False, f"Android 기기({self.serial})에 연결할 수 없습니다: {err or ready_line}"
 
+    def _cancel_flush_timer_locked(self) -> None:
+        timer = self._flush_timer
+        self._flush_timer = None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
+    def _schedule_flush_timer_locked(self) -> None:
+        if self._flush_timer is not None or self._coalesce_interval <= 0.0:
+            return
+        timer = threading.Timer(self._coalesce_interval, self._on_flush_timer)
+        timer.daemon = True
+        self._flush_timer = timer
+        timer.start()
+
+    def _on_flush_timer(self) -> None:
+        with self._lock:
+            self._flush_timer = None
+            if self._connected and self._active_screen:
+                self._flush_pending_move_locked()
+
     def disconnect(self) -> None:
         with self._lock:
             self._intentional_disconnect = True
             self._active_screen = False
+            self._cancel_flush_timer_locked()
             proc = self._proc
             was_uhid = self._uhid_active
             encoding = self._uhid_encoding
+            wq = self._write_queue
             self._proc = None
             self._connected = False
             self._uhid_active = False
@@ -522,6 +612,12 @@ class AdbUhidBridge:
             self._pressed_usages.clear()
             self._pending_dx = 0
             self._pending_dy = 0
+            self._write_started_at = 0.0
+
+        try:
+            wq.put_nowait(None)
+        except Exception:
+            pass
 
         if proc is not None:
             try:
@@ -550,21 +646,16 @@ class AdbUhidBridge:
         if proc is None or proc.stdin is None or proc.poll() is not None:
             self._handle_broken_pipe("Android ADB 파이프 종료")
             return False
-        try:
-            if self._uhid_encoding == "mksh_octal":
-                line = encode_mksh_octal_line(frame)
-            else:
-                line = base64.b64encode(frame) + b"\n"
-            proc.stdin.write(line)
-            proc.stdin.flush()
-            return True
-        except Exception:
-            self._handle_broken_pipe("Android ADB 파이프 쓰기 실패")
-            return False
+        if self._uhid_encoding == "mksh_octal":
+            line = encode_mksh_octal_line(frame)
+        else:
+            line = base64.b64encode(frame) + b"\n"
+        return self._enqueue_pipe_bytes(line)
 
     def _handle_broken_pipe(self, reason: str = "Android ADB 연결 끊김") -> None:
         should_notify = False
         with self._lock:
+            self._cancel_flush_timer_locked()
             if self._connected or not self._disconnect_notified:
                 should_notify = not self._disconnect_notified and not self._intentional_disconnect
                 self._disconnect_notified = True
@@ -573,6 +664,11 @@ class AdbUhidBridge:
             self._active_screen = False
             self._pending_dx = 0
             self._pending_dy = 0
+            self._write_started_at = 0.0
+            try:
+                self._write_queue.put_nowait(None)
+            except Exception:
+                pass
 
         if should_notify and self.on_disconnected:
             threading.Thread(
@@ -582,6 +678,7 @@ class AdbUhidBridge:
             ).start()
 
     def _flush_pending_move_locked(self) -> None:
+        self._cancel_flush_timer_locked()
         if self._pending_dx == 0 and self._pending_dy == 0:
             return
         rem_x, rem_y = self._pending_dx, self._pending_dy
@@ -683,6 +780,9 @@ class AdbUhidBridge:
                         or abs(self._pending_dy) >= 120
                     ):
                         self._flush_pending_move_locked()
+                    else:
+                        # Arm trailing timer so final delta flushes even when movement stops (Issue #1-K)
+                        self._schedule_flush_timer_locked()
                 return
 
             # Flush any pending mouse movement before button/wheel events so click lands at exact spot
@@ -796,8 +896,4 @@ class AdbUhidBridge:
         proc = self._proc
         if proc is None or proc.stdin is None or proc.poll() is not None:
             return
-        try:
-            proc.stdin.write((cmd + "\n").encode("utf-8"))
-            proc.stdin.flush()
-        except Exception:
-            self._handle_broken_pipe("Android ADB fallback 파이프 오류")
+        self._enqueue_pipe_bytes((cmd + "\n").encode("utf-8"))
