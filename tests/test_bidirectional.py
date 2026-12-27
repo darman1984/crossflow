@@ -214,10 +214,27 @@ class TestBidirectionalControl(unittest.TestCase):
         inj._send_input = lambda inp: sent_flags.append(inp.union.mi.dwFlags)  # type: ignore[method-assign]
         inj.enter_screen("left", 0.5, exact_pos=(10, 540))
         self.assertEqual((inj._cur_x, inj._cur_y), (10, 540))
+        sent_flags.clear()
         inj.inject_mouse(MousePacket(MouseEventType.MOVE, MouseButton.NONE, 25, -10, 1, 1))
         self.assertEqual((inj._cur_x, inj._cur_y), (35, 530))
         expected_flag = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
-        self.assertTrue(all(f == expected_flag for f in sent_flags))
+        self.assertIn(expected_flag, sent_flags)
+
+        # When OS cursor is hidden (e.g. client PC with no USB mouse), software cursor overlay auto-activates
+        from unittest.mock import patch
+
+        shown_positions: list[tuple[int, int]] = []
+        hidden_calls: list[bool] = []
+        inj._soft_cursor.show_at = lambda x, y: shown_positions.append((x, y))  # type: ignore[method-assign]
+        inj._soft_cursor.hide = lambda: hidden_calls.append(True)  # type: ignore[method-assign]
+        with patch("client_windows.input_injector.is_os_cursor_visible", return_value=False):
+            inj.enter_screen("left", 0.5, exact_pos=(20, 400))
+            self.assertTrue(inj._use_soft_cursor)
+            inj.inject_mouse(MousePacket(MouseEventType.MOVE, MouseButton.NONE, 15, 5, 2, 1))
+            self.assertIn((35, 405), shown_positions)
+        inj.leave_screen()
+        self.assertFalse(inj._use_soft_cursor)
+        self.assertTrue(len(hidden_calls) >= 1)
 
         # Pre-SetCursorPos stale edge coordinate (~960px jump) within 60ms of enter_remote_mode is ignored
         deltas: list[tuple[int, int]] = []

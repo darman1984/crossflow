@@ -10,6 +10,7 @@ import time
 from ctypes import wintypes
 from typing import Optional
 
+from client_windows.cursor_overlay import SoftwareCursorOverlay, is_os_cursor_visible
 from server_windows.monitor_info import compute_virtual_bounds, enable_dpi_awareness, get_monitors
 from shared.protocol import MouseButton, MouseEventType, MousePacket
 
@@ -127,6 +128,9 @@ class WindowsInputInjector:
         self._cur_x: int = 960
         self._cur_y: int = 540
         self._entered_at: float = 0.0
+        self._soft_cursor = SoftwareCursorOverlay()
+        self._use_soft_cursor: bool = False
+        self._last_cursor_vis_check: float = 0.0
         self.refresh_screen_bounds()
 
     @property
@@ -165,6 +169,40 @@ class WindowsInputInjector:
             return
         ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
 
+    def _wake_os_cursor(self) -> None:
+        """Send a 1px relative MOUSEEVENTF_MOVE so Windows 11 unhides its pointer sprite."""
+        if sys.platform != "win32":
+            return
+        inp = _INPUT(type=INPUT_MOUSE)
+        inp.union.mi = _MOUSEINPUT(dx=1, dy=0, mouseData=0, dwFlags=MOUSEEVENTF_MOVE)
+        self._send_input(inp)
+
+    def _sync_cursor_visibility(self, force: bool = False) -> None:
+        """Ensure a visible cursor exists: wake OS cursor, or enable click-through software cursor overlay."""
+        if sys.platform != "win32":
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_cursor_vis_check) < 0.25:
+            if self._use_soft_cursor:
+                self._soft_cursor.show_at(self._cur_x, self._cur_y)
+            return
+        self._last_cursor_vis_check = now
+        if is_os_cursor_visible():
+            if self._use_soft_cursor:
+                self._use_soft_cursor = False
+                self._soft_cursor.hide()
+        else:
+            # Try waking OS cursor with a 1px relative move, then re-check
+            self._wake_os_cursor()
+            if is_os_cursor_visible():
+                if self._use_soft_cursor:
+                    self._use_soft_cursor = False
+                    self._soft_cursor.hide()
+            else:
+                # Windows still refuses to draw hardware cursor (e.g., no physical mouse attached)
+                self._use_soft_cursor = True
+                self._soft_cursor.show_at(self._cur_x, self._cur_y)
+
     def _move_cursor_absolute(self, x: int, y: int) -> None:
         """Move cursor to exact virtual desktop pixel via SendInput ABSOLUTE|VIRTUALDESK.
 
@@ -188,6 +226,8 @@ class WindowsInputInjector:
             dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
         )
         self._send_input(inp)
+        if self._use_soft_cursor:
+            self._soft_cursor.show_at(cx, cy)
 
     def enter_screen(
         self,
@@ -222,14 +262,18 @@ class WindowsInputInjector:
             self._entry_edge = entry_edge
             self._entered_at = time.monotonic()
             self._active = True
+            self._wake_os_cursor()
             self._move_cursor_absolute(x, y)
-            logger.info("Entered screen via %s at (%d, %d)", entry_edge, x, y)
+            self._sync_cursor_visibility(force=True)
+            logger.info("Entered screen via %s at (%d, %d) [soft_cursor=%s]", entry_edge, x, y, self._use_soft_cursor)
             return x, y
 
     def leave_screen(self) -> None:
-        """Deactivate remote control and safely release any held keys and mouse buttons (#4)."""
+        """Deactivate remote control, hide software cursor if active, and release held inputs (#4)."""
         with self._lock:
             self._active = False
+            self._use_soft_cursor = False
+        self._soft_cursor.hide()
         self.release_all_inputs()
 
     def inject_mouse_button(self, button: MouseButton, is_down: bool) -> None:
@@ -287,6 +331,7 @@ class WindowsInputInjector:
                         return ("bottom", min(max(norm, 0.0), 1.0))
 
                 self._move_cursor_absolute(nx, ny)
+                self._sync_cursor_visibility(force=False)
                 return None
 
             if pkt.event_type in (MouseEventType.BUTTON_DOWN, MouseEventType.BUTTON_UP):
